@@ -104,13 +104,25 @@ pub struct PlayerSummary {
     pub adr: f64,
     pub hs_percentage: f64,
     pub wallbangs: i32,
+    /// Kills shot through smoke (`thrusmoke` flag on `player_death`).
     pub smoke_kills: i32,
+    /// Kills the ATTACKER scored while they themselves were flash-blinded
+    /// ("Blind Monk").
     pub blind_kills: i32,
+    /// Kills of victims who were flash-blinded at the moment of death.
     pub blinded_kills: i32,
     pub flash_duration: f64,
     pub enemies_flashed: i32,
     pub bomb_plants: i32,
     pub bomb_defuses: i32,
+    /// Kills per weapon, keyed by normalized weapon name (lowercase,
+    /// `weapon_` prefix stripped, all knife variants collapsed to "knife" —
+    /// see `parse::normalize_weapon_name`). Counts exactly the kills that
+    /// `kills` counts (enemy kills only; team-kills and suicides excluded),
+    /// so the values sum to `kills`. The consumer treats this field as
+    /// serde-default, so adding it is backwards-compatible.
+    #[serde(default)]
+    pub weapon_kills: BTreeMap<String, i32>,
     /// Outgoing interactions keyed by target SteamID64.
     pub outgoing_interactions: BTreeMap<String, PlayerInteraction>,
     /// Incoming interactions keyed by source SteamID64.

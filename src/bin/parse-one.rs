@@ -82,6 +82,18 @@ fn main() {
             p.adr,
             p.team.as_ref().map(|t| t.team_name.as_str()).unwrap_or("-")
         );
+        let weapons: Vec<String> = p
+            .weapon_kills
+            .iter()
+            .map(|(w, n)| format!("{w}:{n}"))
+            .collect();
+        println!(
+            "  weapons[{}] blind:{} blinded:{} smoke:{}",
+            weapons.join(" "),
+            p.blind_kills,
+            p.blinded_kills,
+            p.smoke_kills
+        );
     }
     let total_score: i32 = stats.final_score.values().sum();
     println!(

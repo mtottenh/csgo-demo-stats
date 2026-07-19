@@ -146,6 +146,75 @@ fn round2(v: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
+// Weapon-name normalization
+// ---------------------------------------------------------------------------
+
+/// Normalize a raw `player_death` weapon string into an award-friendly key:
+/// lowercase, `weapon_` prefix stripped, and every knife variant collapsed to
+/// `"knife"` (stock knives `knife`/`knife_t`/`knife_ct` as well as cosmetic
+/// ones like `knife_karambit` or `knife_butterfly`; `bayonet` is the one
+/// cosmetic knife whose name carries no `knife` prefix).
+pub fn normalize_weapon_name(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let name = lower.strip_prefix("weapon_").unwrap_or(&lower);
+    if name == "bayonet" || name.starts_with("knife") {
+        return "knife".to_string();
+    }
+    name.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Flash-blind tracking
+// ---------------------------------------------------------------------------
+
+/// Per-player flash-blind windows, built from `player_blind` events.
+///
+/// A `player_blind` event says its `user` is blinded for `blind_duration`
+/// seconds starting at the event tick. Overlapping flashes keep whichever
+/// window ends latest, so a short pop-flash never truncates an earlier full
+/// blind. A player counts as blind strictly before the window's end tick.
+///
+/// Only the expiry tick is stored: events are consumed in tick order, so
+/// `is_blind` is never queried for ticks before the recording flash.
+#[derive(Default)]
+struct BlindTracker {
+    until_tick: AHashMap<u64, f64>,
+}
+
+impl BlindTracker {
+    fn record(&mut self, sid: u64, tick: i32, duration_secs: f64) {
+        let until = f64::from(tick) + duration_secs * TICKRATE;
+        let slot = self.until_tick.entry(sid).or_insert(0.0);
+        if until > *slot {
+            *slot = until;
+        }
+    }
+
+    fn is_blind(&self, sid: u64, tick: i32) -> bool {
+        self.until_tick
+            .get(&sid)
+            .is_some_and(|&t| t > f64::from(tick))
+    }
+}
+
+/// Record a `player_blind` event's window for its (real-player) victim.
+fn record_blind_event(blind: &mut BlindTracker, ev: &GameEvent) {
+    if let Some(v) = prefixed_steamid(ev, "user") {
+        let duration = field_f64(ev, "blind_duration").unwrap_or(0.0);
+        blind.record(v, ev.tick, duration);
+    }
+}
+
+/// Whether the ATTACKER of a `player_death` was flash-blinded at the kill.
+///
+/// Prefers the engine's own `attackerblind` flag on the event (authoritative);
+/// falls back to the attacker's tracked blind window for demos whose event
+/// descriptor lacks that field.
+fn attacker_was_blind(ev: &GameEvent, blind: &BlindTracker, attacker: u64) -> bool {
+    field_bool(ev, "attackerblind").unwrap_or_else(|| blind.is_blind(attacker, ev.tick))
+}
+
+// ---------------------------------------------------------------------------
 // Aggregation
 // ---------------------------------------------------------------------------
 
@@ -594,8 +663,8 @@ fn aggregate(
         .collect();
     let mut round_stats: Vec<AHashMap<u64, RoundPlayerStats>> = vec![AHashMap::default(); n_rounds];
     let mut round_events: Vec<Vec<RoundEvent>> = vec![Vec::new(); n_rounds];
-    // Flash-blindness expiry (in ticks) per player, for blinded_kills.
-    let mut blind_until: AHashMap<u64, f64> = AHashMap::default();
+    // Flash-blind windows per player, for blind_kills / blinded_kills.
+    let mut blind = BlindTracker::default();
     // Remaining health per player within the current round; used to cap
     // player_hurt's raw dmg_health (which is uncapped — an AWP kill can
     // report 400+) at the victim's actual remaining health.
@@ -635,21 +704,46 @@ fn aggregate(
                     }
                 }
                 if let (Some(a), Some(v)) = (attacker, victim) {
+                    // This branch counts a "kill": suicides (a == v) and
+                    // team-kills (!enemies) are excluded from `kills`, and
+                    // weapon_kills / smoke / blind stats below mirror exactly
+                    // that treatment.
                     if a != v && enemies(a, v) {
-                        let victim_blind =
-                            blind_until.get(&v).is_some_and(|&t| t > f64::from(ev.tick));
+                        // blinded_kills: the VICTIM was flash-blinded at the
+                        // moment of death. player_death carries no victim-blind
+                        // flag, so this is always derived from the tracked
+                        // player_blind windows.
+                        let victim_blind = blind.is_blind(v, ev.tick);
                         if let Some(s) = summaries.get_mut(&a) {
                             s.kills += 1;
+                            // Per-weapon kill counts, normalized ("weapon_"
+                            // prefix stripped, knives unified). A missing
+                            // weapon name (not observed in practice) counts as
+                            // "unknown" so the values always sum to `kills`.
+                            *s.weapon_kills
+                                .entry(normalize_weapon_name(
+                                    weapon.as_deref().unwrap_or("unknown"),
+                                ))
+                                .or_insert(0) += 1;
                             if headshot {
                                 s.headshot_kills += 1;
                             }
                             if field_i32(ev, "penetrated").unwrap_or(0) > 0 {
                                 s.wallbangs += 1;
                             }
+                            // smoke_kills: the engine sets `thrusmoke` on
+                            // player_death (event fields are decoded from the
+                            // demo's own event descriptor — see demoparser
+                            // second_pass/game_events.rs — and this field is
+                            // confirmed populated in real CS2 demos).
                             if field_bool(ev, "thrusmoke").unwrap_or(false) {
                                 s.smoke_kills += 1;
                             }
-                            if field_bool(ev, "attackerblind").unwrap_or(false) {
+                            // blind_kills: the ATTACKER was flash-blinded when
+                            // they scored the kill ("Blind Monk"). Uses the
+                            // engine's `attackerblind` flag, falling back to
+                            // the attacker's tracked blind window.
+                            if attacker_was_blind(ev, &blind, a) {
                                 s.blind_kills += 1;
                             }
                             if victim_blind {
@@ -750,13 +844,7 @@ fn aggregate(
                 let victim = prefixed_steamid(ev, "user");
                 let attacker = prefixed_steamid(ev, "attacker");
                 let duration = field_f64(ev, "blind_duration").unwrap_or(0.0);
-                if let Some(v) = victim {
-                    let until = f64::from(ev.tick) + duration * TICKRATE;
-                    let slot = blind_until.entry(v).or_insert(0.0);
-                    if until > *slot {
-                        *slot = until;
-                    }
-                }
+                record_blind_event(&mut blind, ev);
                 if let (Some(a), Some(v)) = (attacker, victim) {
                     if a != v && enemies(a, v) {
                         if let Some(s) = summaries.get_mut(&a) {
@@ -874,6 +962,142 @@ fn aggregate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use demoparser::second_pass::game_events::EventField;
+
+    /// Build a synthetic game event with the given fields.
+    fn ev(name: &str, tick: i32, fields: Vec<(&str, Variant)>) -> GameEvent {
+        GameEvent {
+            name: name.to_string(),
+            tick,
+            fields: fields
+                .into_iter()
+                .map(|(n, d)| EventField {
+                    name: n.to_string(),
+                    data: Some(d),
+                })
+                .collect(),
+        }
+    }
+
+    const SID_A: u64 = STEAMID64_MIN + 1;
+    const SID_B: u64 = STEAMID64_MIN + 2;
+
+    #[test]
+    fn weapon_name_normalization() {
+        // Lowercasing and prefix stripping.
+        assert_eq!(normalize_weapon_name("ak47"), "ak47");
+        assert_eq!(normalize_weapon_name("AK47"), "ak47");
+        assert_eq!(normalize_weapon_name("weapon_ak47"), "ak47");
+        assert_eq!(normalize_weapon_name("weapon_mag7"), "mag7");
+        assert_eq!(normalize_weapon_name("WEAPON_AWP"), "awp");
+        // Non-knife names keep their suffixes.
+        assert_eq!(normalize_weapon_name("m4a1_silencer"), "m4a1_silencer");
+        assert_eq!(normalize_weapon_name("usp_silencer"), "usp_silencer");
+        assert_eq!(normalize_weapon_name("hegrenade"), "hegrenade");
+        // Knife unification: stock and cosmetic variants, incl. bayonet.
+        for raw in [
+            "knife",
+            "knife_t",
+            "knife_ct",
+            "knife_karambit",
+            "knife_m9_bayonet",
+            "knife_butterfly",
+            "knife_flip",
+            "bayonet",
+            "weapon_knife",
+            "weapon_bayonet",
+            "weapon_knife_karambit",
+        ] {
+            assert_eq!(normalize_weapon_name(raw), "knife", "raw: {raw}");
+        }
+    }
+
+    #[test]
+    fn blind_tracker_window_and_expiry() {
+        let mut blind = BlindTracker::default();
+        assert!(!blind.is_blind(SID_A, 100), "not blind before any flash");
+
+        // 2.0s flash at tick 1000 => blind until tick 1000 + 2*64 = 1128.
+        blind.record(SID_A, 1000, 2.0);
+        assert!(blind.is_blind(SID_A, 1000));
+        assert!(blind.is_blind(SID_A, 1127));
+        assert!(!blind.is_blind(SID_A, 1128), "expiry is exclusive");
+        assert!(!blind.is_blind(SID_B, 1050), "other players unaffected");
+    }
+
+    #[test]
+    fn blind_tracker_keeps_latest_ending_window() {
+        let mut blind = BlindTracker::default();
+        // Long flash, then a short pop-flash inside it: the long window wins.
+        blind.record(SID_A, 1000, 3.0); // until 1192
+        blind.record(SID_A, 1050, 0.2); // until 1062.8 — must not truncate
+        assert!(blind.is_blind(SID_A, 1150));
+        // A later flash extending past the current window does extend it.
+        blind.record(SID_A, 1180, 1.0); // until 1244
+        assert!(blind.is_blind(SID_A, 1243));
+        assert!(!blind.is_blind(SID_A, 1244));
+    }
+
+    #[test]
+    fn blind_window_recorded_from_synthetic_player_blind_event() {
+        let mut blind = BlindTracker::default();
+        record_blind_event(
+            &mut blind,
+            &ev(
+                "player_blind",
+                1000,
+                vec![
+                    ("user_steamid", Variant::U64(SID_A)),
+                    ("attacker_steamid", Variant::U64(SID_B)),
+                    ("blind_duration", Variant::F32(1.5)), // until 1096
+                ],
+            ),
+        );
+        assert!(blind.is_blind(SID_A, 1095));
+        assert!(!blind.is_blind(SID_A, 1096));
+        assert!(!blind.is_blind(SID_B, 1050), "attacker is not blinded");
+
+        // Bot / invalid steamids are ignored.
+        record_blind_event(
+            &mut blind,
+            &ev(
+                "player_blind",
+                2000,
+                vec![
+                    ("user_steamid", Variant::U64(7)),
+                    ("blind_duration", Variant::F32(9.0)),
+                ],
+            ),
+        );
+        assert!(!blind.is_blind(7, 2001));
+    }
+
+    #[test]
+    fn attacker_blind_prefers_event_flag_then_falls_back_to_window() {
+        let mut blind = BlindTracker::default();
+        blind.record(SID_A, 1000, 2.0); // blind until 1128
+
+        // Explicit engine flag wins in both directions.
+        let death_flag_true = ev(
+            "player_death",
+            5000, // window long expired
+            vec![("attackerblind", Variant::Bool(true))],
+        );
+        assert!(attacker_was_blind(&death_flag_true, &blind, SID_A));
+        let death_flag_false = ev(
+            "player_death",
+            1050, // inside the window
+            vec![("attackerblind", Variant::Bool(false))],
+        );
+        assert!(!attacker_was_blind(&death_flag_false, &blind, SID_A));
+
+        // Without the field, fall back to the tracked window.
+        let death_no_flag = ev("player_death", 1050, vec![]);
+        assert!(attacker_was_blind(&death_no_flag, &blind, SID_A));
+        let death_late = ev("player_death", 1200, vec![]);
+        assert!(!attacker_was_blind(&death_late, &blind, SID_A));
+        assert!(!attacker_was_blind(&death_no_flag, &blind, SID_B));
+    }
 
     #[test]
     fn team_names_parsed_from_filename() {

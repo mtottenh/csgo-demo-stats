@@ -163,6 +163,9 @@ fn sample_stats() -> DemoStats {
     final_score.insert(team2.team_name.clone(), 0);
 
     let sid = 76561198000000001u64;
+    let mut weapon_kills = BTreeMap::new();
+    weapon_kills.insert("ak47".to_string(), 1);
+    weapon_kills.insert("knife".to_string(), 1);
     let mut player_summaries = BTreeMap::new();
     player_summaries.insert(
         sid.to_string(),
@@ -175,6 +178,9 @@ fn sample_stats() -> DemoStats {
             damage_dealt: 205,
             adr: 205.0,
             hs_percentage: 50.0,
+            blind_kills: 1,
+            blinded_kills: 1,
+            weapon_kills,
             ..Default::default()
         },
     );
@@ -259,8 +265,12 @@ fn synthetic_output_deserializes_through_consumer_structs() {
     assert_eq!(ps.player_id, 76561198000000001);
     assert_eq!(ps.kills, 2);
     assert_eq!(ps.team.as_ref().unwrap().team_id, 1);
-    // Fields we never emit must default cleanly.
-    assert!(ps.weapon_kills.is_empty());
+    assert_eq!(ps.blind_kills, 1);
+    assert_eq!(ps.blinded_kills, 1);
+    // weapon_kills round-trips through the consumer's serde-default HashMap.
+    assert_eq!(ps.weapon_kills["ak47"], 1);
+    assert_eq!(ps.weapon_kills["knife"], 1);
+    assert_eq!(ps.weapon_kills.values().sum::<i32>(), ps.kills);
 }
 
 /// Round-trip the real generated output (produced by the ignored
@@ -290,5 +300,26 @@ fn real_generated_output_deserializes_through_consumer_structs() {
         assert!(parsed.teams.contains_key(&round.winner_team));
         assert_eq!(round.player_states.len(), 10);
         assert_eq!(round.player_stats.len(), 10);
+    }
+    // weapon_kills invariants. Stats files generated before weapon_kills
+    // existed deserialize with empty maps (serde-default), so only enforce
+    // the sum invariant when the map is populated.
+    for ps in parsed.player_summaries.values() {
+        if !ps.weapon_kills.is_empty() {
+            assert_eq!(
+                ps.weapon_kills.values().sum::<i32>(),
+                ps.kills,
+                "{}: weapon_kills must sum to kills",
+                ps.player_name
+            );
+            for key in ps.weapon_kills.keys() {
+                assert!(
+                    !key.starts_with("weapon_") && *key == key.to_ascii_lowercase(),
+                    "unnormalized weapon key: {key}"
+                );
+            }
+        }
+        assert!(ps.blind_kills <= ps.kills);
+        assert!(ps.blinded_kills <= ps.kills);
     }
 }

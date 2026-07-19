@@ -65,6 +65,46 @@ fn parses_real_demo_with_plausible_stats() {
         assert!(p.headshot_kills <= p.kills);
         assert!(p.team.is_some());
         assert!(p.adr >= 0.0);
+
+        // weapon_kills: populated for anyone with kills, keys normalized,
+        // and — since it counts exactly the same enemy-kill events as
+        // `kills` — the values sum to `kills` exactly.
+        if p.kills > 0 {
+            assert!(
+                !p.weapon_kills.is_empty(),
+                "{} has {} kills but empty weapon_kills",
+                p.player_name,
+                p.kills
+            );
+        }
+        assert_eq!(
+            p.weapon_kills.values().sum::<i32>(),
+            p.kills,
+            "{}: weapon_kills must sum to kills",
+            p.player_name
+        );
+        for key in p.weapon_kills.keys() {
+            assert!(
+                !key.is_empty()
+                    && !key.starts_with("weapon_")
+                    && !key.starts_with("knife_")
+                    && *key != "bayonet"
+                    && *key == key.to_ascii_lowercase(),
+                "unnormalized weapon key: {key}"
+            );
+        }
+
+        // Blind stats: bounded by kills and in a plausible per-match range.
+        assert!(p.blind_kills <= p.kills);
+        assert!(p.blinded_kills <= p.kills);
+        assert!(p.smoke_kills <= p.kills);
+        assert!(
+            (0..=5).contains(&p.blind_kills),
+            "{} has implausible blind_kills {}",
+            p.player_name,
+            p.blind_kills
+        );
+
         total_kills += p.kills;
     }
     // A full match has a substantial number of kills.
