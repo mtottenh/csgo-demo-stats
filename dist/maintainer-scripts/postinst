@@ -1,0 +1,38 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        # Shared `portal` system user (also created by portal-api/portal-scanner
+        # postinst when co-hosted). Create a minimal one when standalone.
+        if ! getent passwd portal >/dev/null; then
+            adduser --system --group \
+                --home /var/lib/portal \
+                --no-create-home \
+                --shell /usr/sbin/nologin \
+                --gecos "Gaming Portal demo stats" \
+                portal
+        fi
+
+        install -d -o portal -g portal -m 0750 /var/lib/portal-demo-stats
+        install -d -o portal -g portal -m 0750 /var/lib/portal-demo-stats/demos
+        install -d -o portal -g portal -m 0750 /var/lib/portal-demo-stats/stats
+        install -d -o root   -g portal -m 0750 /etc/portal
+
+        if [ ! -f /etc/portal/demo-stats.env ]; then
+            cp /etc/portal/demo-stats.env.example /etc/portal/demo-stats.env
+            chown root:portal /etc/portal/demo-stats.env
+            chmod 0640 /etc/portal/demo-stats.env
+            echo "portal-demo-stats: seeded /etc/portal/demo-stats.env from example"
+        fi
+        ;;
+
+    abort-upgrade|abort-remove|abort-deconfigure) ;;
+
+    *)
+        echo "postinst: unknown arg $1" >&2
+        exit 1
+        ;;
+esac
+
+#DEBHELPER#

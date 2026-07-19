@@ -1,0 +1,104 @@
+# portal-demo-stats
+
+Self-hosted CS2 demo stats service — a drop-in replacement for the external
+`demos.cs210mans.uk` service the gaming portal used to depend on.
+
+It watches a demos directory (optionally fed from S3-compatible object
+storage), parses CS2 GOTV demos (`.dem` / `.dem.bz2`) with the
+[LaihoE demoparser](https://github.com/LaihoE/demoparser) core, aggregates
+match statistics, and serves them as JSON in the exact schema the portal's
+`portal-plugins` crate deserializes
+(`api/crates/portal-plugins/src/games/cs2/demo_stats.rs`, `schema_version: 3`).
+
+This is deliberately a standalone cargo project (not part of the `api`
+workspace) so the heavy demo-parser dependency doesn't slow the portal's CI.
+
+## HTTP API
+
+| Endpoint | Description |
+|---|---|
+| `GET /stats/{demo}.dem.stats.json` | Stats JSON for a parsed demo (404 until parsed). File names are served literally; for `X.dem.bz2` the stats file is `X.dem.stats.json`. |
+| `GET /health` | `{"status":"ok","parsed":n,"pending":n,"failed":n}` |
+
+## Configuration (environment)
+
+| Variable | Default | Description |
+|---|---|---|
+| `DEMO_STATS_PORT` | `3100` | HTTP listen port (binds `0.0.0.0`). |
+| `DEMO_STATS_DATA_DIR` | `./data` | Data directory; the service uses `demos/` and `stats/` subdirectories inside it. |
+| `DEMO_STATS_SCAN_INTERVAL_SECS` | `60` | Scan (and S3 poll) interval. |
+| `DEMO_STATS_S3_BUCKET` | unset | Enable the S3 source: new `.dem`/`.dem.bz2` objects are downloaded to `demos/`. |
+| `DEMO_STATS_S3_ENDPOINT` | unset | Custom S3 endpoint (e.g. Linode Object Storage). |
+| `DEMO_STATS_S3_REGION` | `us-east-1` | S3 region. |
+| `DEMO_STATS_S3_PREFIX` | empty | Key prefix to list under. |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | unset | S3 credentials (standard AWS env vars). |
+| `RUST_LOG` | `portal_demo_stats=info` | Log filtering. |
+
+Behavior notes:
+
+- Parsing is CPU-heavy and runs one demo at a time on the blocking pool.
+- Stats files are written atomically (tmp + rename); nothing is written on
+  parse failure. A failing demo is retried at most 3 times per process
+  lifetime and then reported in `/health` as `failed`.
+- Dropping a demo file into `{data_dir}/demos/` is enough — no S3 required.
+
+## Building
+
+```bash
+cargo build --release
+```
+
+Caveats on first build: the demo parser's `build.rs` runs `cargo run` in the
+sibling `../demoparser/src/csgoproto` project, whose own build script performs
+a `git clone` of `SteamDatabase/GameTracking-CS2` — so the **first** build
+needs network access and takes several minutes. The parser is a path
+dependency, so the `demoparser` checkout must sit next to this repo:
+
+```
+community_gaming/
+├── demoparser/
+└── demo-stats-service/   (this repo)
+```
+
+## Testing
+
+```bash
+cargo test                       # unit + schema conformance tests
+# with a real demo in testdata/ (gitignored):
+cargo test --test real_demo -- --ignored --nocapture
+# or parse a single file ad hoc:
+cargo run --release --bin parse-one -- testdata/some_match.dem.bz2 --json out.json
+```
+
+## Deployment (Debian package + systemd)
+
+Packaging metadata lives in `Cargo.toml` (`[package.metadata.deb]`), modeled
+on the portal's `portal-scanner` package:
+
+```bash
+cargo install cargo-deb   # once
+cargo deb                 # builds target/debian/portal-demo-stats_*.deb
+```
+
+The package installs:
+
+- `/usr/bin/portal-demo-stats`
+- `lib/systemd/system/portal-demo-stats.service` (hardened unit, runs as the
+  `portal` system user, `EnvironmentFile=/etc/portal/demo-stats.env`)
+- `/etc/portal/demo-stats.env.example` (postinst seeds
+  `/etc/portal/demo-stats.env` from it on first install)
+- postinst creates the `portal` user (if absent) and
+  `/var/lib/portal-demo-stats/{demos,stats}`.
+
+## Pointing the portal at it
+
+Set the portal's CS2 demo service URL to this host:
+
+```
+CS2_DEMO_SERVICE_URL=https://demos.example.org
+```
+
+The portal requests `{base}/stats/{demo_name}.dem.stats.json`. Note that in
+production the portal validates the URL is **https and non-private**, so put
+this service behind TLS (e.g. a reverse proxy with a certificate) on a public
+hostname; plain `http://` or private/LAN addresses are only accepted in dev.

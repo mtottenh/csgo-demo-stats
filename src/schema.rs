@@ -1,0 +1,126 @@
+//! Output JSON schema.
+//!
+//! This mirrors the portal's deserializer contract in
+//! `api/crates/portal-plugins/src/games/cs2/demo_stats.rs` (Cs2DemoStats et al).
+//! Field names and types must not drift from that file.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const SCHEMA_VERSION: i32 = 3;
+
+/// Top-level stats document served as `{demo}.dem.stats.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DemoStats {
+    pub schema_version: i32,
+    /// Map name, e.g. "de_inferno".
+    pub map: String,
+    /// RFC-3339 match date.
+    pub match_date: String,
+    /// Original demo file name (including `.bz2` when applicable).
+    pub demo_file: String,
+    /// `match_YYYYMMDD-HHMMSS_<8hexhash>` — hash is the first 8 hex chars of
+    /// sha256 of the demo file name.
+    pub match_id: String,
+    /// Keyed by team name.
+    pub teams: BTreeMap<String, TeamInfo>,
+    /// Keyed by team name.
+    pub final_score: BTreeMap<String, i32>,
+    /// Keyed by SteamID64 (as string).
+    pub player_summaries: BTreeMap<String, PlayerSummary>,
+    pub rounds: Vec<RoundData>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamInfo {
+    pub team_id: i32,
+    pub team_name: String,
+    /// "T" or "CT".
+    pub team_side: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoundData {
+    /// 1-based.
+    pub round_number: i32,
+    pub winner_team: String,
+    pub winner_side: String,
+    /// Cumulative score after this round, keyed by team name.
+    pub round_score: BTreeMap<String, i32>,
+    /// Keyed by SteamID64 (as string).
+    pub player_states: BTreeMap<String, PlayerState>,
+    pub events: Vec<RoundEvent>,
+    /// Keyed by SteamID64 (as string).
+    pub player_stats: BTreeMap<String, RoundPlayerStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerState {
+    pub player_id: u64,
+    pub player_name: String,
+    pub team: TeamInfo,
+    /// Money at round start. Not derivable cheaply from the event stream, so
+    /// this service always emits 0 (the field is required by the consumer).
+    pub starting_money: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoundPlayerStats {
+    pub kills: i32,
+    pub deaths: i32,
+    pub assists: i32,
+    pub damage: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoundEvent {
+    /// Only "kill" events are emitted (the consumer treats events as
+    /// optional-rich data).
+    pub event_type: String,
+    /// Seconds since round start.
+    pub event_time: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_player_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_player_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weapon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_headshot: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlayerSummary {
+    pub player_id: u64,
+    pub player_name: String,
+    pub team: Option<TeamInfo>,
+    pub kills: i32,
+    pub deaths: i32,
+    pub assists: i32,
+    pub headshot_kills: i32,
+    pub flash_assists: i32,
+    pub damage_dealt: i32,
+    pub utility_damage: i32,
+    pub adr: f64,
+    pub hs_percentage: f64,
+    pub wallbangs: i32,
+    pub smoke_kills: i32,
+    pub blind_kills: i32,
+    pub blinded_kills: i32,
+    pub flash_duration: f64,
+    pub enemies_flashed: i32,
+    pub bomb_plants: i32,
+    pub bomb_defuses: i32,
+    /// Outgoing interactions keyed by target SteamID64.
+    pub outgoing_interactions: BTreeMap<String, PlayerInteraction>,
+    /// Incoming interactions keyed by source SteamID64.
+    pub incoming_interactions: BTreeMap<String, PlayerInteraction>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlayerInteraction {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub killed: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assisted: Option<i32>,
+}

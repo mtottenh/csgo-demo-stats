@@ -1,0 +1,73 @@
+[package]
+name = "portal-demo-stats"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Self-hosted CS2 demo stats HTTP service (replacement for the external demos.cs210mans.uk service)"
+
+[[bin]]
+name = "portal-demo-stats"
+path = "src/main.rs"
+
+[[bin]]
+name = "parse-one"
+path = "src/bin/parse-one.rs"
+
+[lib]
+name = "portal_demo_stats"
+path = "src/lib.rs"
+
+[dependencies]
+# CS2 demo parser (LaihoE/demoparser core). NOTE: its build.rs shells out to
+# `cargo run` in ../csgoproto, whose build.rs does a `git clone` of
+# SteamDatabase/GameTracking-CS2 on first build (needs network once).
+demoparser = { package = "parser", path = "../demoparser/src/parser" }
+
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+bzip2 = "0.5"
+memmap2 = "0.9"
+ahash = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Optional S3 demo source (runtime-optional: only used when DEMO_STATS_S3_BUCKET is set)
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
+
+[profile.release]
+# The parser is CPU-bound; keep full optimization but cheap-to-build defaults otherwise.
+debug = false
+
+# ---------------------------------------------------------------------------
+# cargo-deb packaging (modeled on api/crates/portal-scanner). Build with:
+#   cargo deb
+# ---------------------------------------------------------------------------
+[package.metadata.deb]
+name = "portal-demo-stats"
+maintainer = "Gaming Portal Ops <ops@gaming-portal.invalid>"
+copyright = "2026, Gaming Portal"
+extended-description = """\
+Self-hosted CS2 demo stats service. Watches a demos directory (optionally fed
+from S3-compatible object storage), parses .dem/.dem.bz2 files and serves
+pre-aggregated match statistics JSON over HTTP for the gaming portal."""
+depends = "$auto, ca-certificates"
+section = "net"
+priority = "optional"
+assets = [
+    ["target/release/portal-demo-stats", "usr/bin/portal-demo-stats", "755"],
+    ["dist/portal-demo-stats.env.example", "etc/portal/demo-stats.env.example", "0644"],
+    ["dist/portal-demo-stats.service", "lib/systemd/system/portal-demo-stats.service", "0644"],
+]
+maintainer-scripts = "dist/maintainer-scripts"
+conf-files = ["/etc/portal/demo-stats.env"]
+systemd-units = { unit-name = "portal-demo-stats", enable = true, start = true, restart-after-upgrade = true }

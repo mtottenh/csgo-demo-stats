@@ -1,0 +1,7 @@
+/target
+/data
+/testdata
+*.dem
+*.dem.bz2
+*.stats.json
+*.tmp

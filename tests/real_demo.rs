@@ -1,0 +1,107 @@
+//! End-to-end test against a real demo in `testdata/` (gitignored).
+//!
+//! Ignored by default: needs the ~85 MB demo present and takes minutes.
+//! Run with:
+//!   cargo test --test real_demo -- --ignored --nocapture
+
+use bzip2::read::MultiBzDecoder;
+use chrono::{DateTime, Utc};
+use portal_demo_stats::parse::parse_demo_stats;
+use std::io::Read;
+use std::path::PathBuf;
+
+const DEMO_NAME: &str = "003802311790264582805_1309061287.dem.bz2";
+
+fn testdata(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata")
+        .join(name)
+}
+
+#[test]
+#[ignore = "requires the real demo in testdata/ and several minutes of CPU"]
+fn parses_real_demo_with_plausible_stats() {
+    let path = testdata(DEMO_NAME);
+    let file = std::fs::File::open(&path)
+        .unwrap_or_else(|e| panic!("missing test demo {}: {e}", path.display()));
+    let mut bytes = Vec::new();
+    MultiBzDecoder::new(file)
+        .read_to_end(&mut bytes)
+        .expect("bunzip2");
+
+    let mtime: DateTime<Utc> = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .map(DateTime::<Utc>::from)
+        .unwrap_or_else(|_| Utc::now());
+
+    let stats = parse_demo_stats(&bytes, DEMO_NAME, mtime).expect("parse");
+
+    // Map name populated.
+    assert!(
+        stats.map.starts_with("de_") || !stats.map.is_empty(),
+        "map: {}",
+        stats.map
+    );
+
+    // Exactly two teams, 10 players.
+    assert_eq!(stats.teams.len(), 2);
+    assert_eq!(stats.player_summaries.len(), 10, "expected a 5v5 match");
+
+    // Rounds present; final score sums to rounds played.
+    assert!(!stats.rounds.is_empty());
+    let total: i32 = stats.final_score.values().sum();
+    assert_eq!(total, stats.rounds.len() as i32);
+
+    // Plausible per-player kill counts and internal consistency.
+    let mut total_kills = 0;
+    for (sid, p) in &stats.player_summaries {
+        assert_eq!(&p.player_id.to_string(), sid);
+        assert!(
+            (0..=60).contains(&p.kills),
+            "{} has implausible kills {}",
+            p.player_name,
+            p.kills
+        );
+        assert!(p.headshot_kills <= p.kills);
+        assert!(p.team.is_some());
+        assert!(p.adr >= 0.0);
+        total_kills += p.kills;
+    }
+    // A full match has a substantial number of kills.
+    assert!(
+        total_kills > stats.rounds.len() as i32 * 3,
+        "total kills {total_kills}"
+    );
+
+    // Per-round data shape.
+    for round in &stats.rounds {
+        assert!(stats.teams.contains_key(&round.winner_team));
+        assert!(matches!(round.winner_side.as_str(), "T" | "CT"));
+        assert_eq!(round.player_states.len(), 10);
+        assert_eq!(round.player_stats.len(), 10);
+        for ev in &round.events {
+            assert_eq!(ev.event_type, "kill");
+            assert!(ev.event_time >= 0.0);
+        }
+    }
+
+    // Round kills should roughly reconcile with summary kills.
+    let round_kills: i32 = stats
+        .rounds
+        .iter()
+        .flat_map(|r| r.player_stats.values())
+        .map(|s| s.kills)
+        .sum();
+    assert_eq!(round_kills, total_kills);
+
+    // Persist the output for the schema-conformance test to pick up.
+    let out = testdata("003802311790264582805_1309061287.dem.stats.json");
+    std::fs::write(&out, serde_json::to_vec_pretty(&stats).unwrap()).expect("write stats json");
+    eprintln!(
+        "map={} rounds={} score={:?} -> wrote {}",
+        stats.map,
+        stats.rounds.len(),
+        stats.final_score,
+        out.display()
+    );
+}
