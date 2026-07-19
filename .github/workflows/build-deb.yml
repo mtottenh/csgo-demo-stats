@@ -1,0 +1,51 @@
+name: build-deb
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: demo-stats-service
+
+      - uses: actions/checkout@v4
+        with:
+          repository: LaihoE/demoparser
+          ref: edc8b46008fb1e429cd43fd21d7306ff7df4ff9d
+          path: demoparser
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.88"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: demo-stats-service
+
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked
+
+      - name: Build deb
+        working-directory: demo-stats-service
+        run: cargo deb
+
+      - name: Upload to release
+        if: startsWith(github.ref, 'refs/tags/')
+        working-directory: demo-stats-service
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${GITHUB_REF_NAME}" target/debian/*.deb --clobber --repo "${GITHUB_REPOSITORY}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portal-demo-stats-deb
+          path: demo-stats-service/target/debian/*.deb
