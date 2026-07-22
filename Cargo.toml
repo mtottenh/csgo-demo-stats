@@ -78,8 +78,14 @@ priority = "optional"
 assets = [
     ["target/release/portal-demo-stats", "usr/bin/portal-demo-stats", "755"],
     ["dist/portal-demo-stats.env.example", "etc/portal/demo-stats.env.example", "0644"],
-    ["dist/portal-demo-stats.service", "lib/systemd/system/portal-demo-stats.service", "0644"],
 ]
 maintainer-scripts = "dist/maintainer-scripts"
-conf-files = ["/etc/portal/demo-stats.env"]
-systemd-units = { unit-name = "portal-demo-stats", enable = true, start = true, restart-after-upgrade = true }
+# The unit lives in dist/ and is installed + wired for enable/start/stop by
+# cargo-deb's systemd integration. `unit-scripts` MUST point at the directory
+# holding the .service — cargo-deb otherwise searches maintainer-scripts/,
+# finds nothing, and silently ships the unit without the systemctl hooks.
+# (Do NOT also list the .service as an asset — cargo-deb installs it from here.)
+# /etc/portal/demo-stats.env is created by postinst (not shipped), so it is
+# deliberately NOT a conf-file; the shipped demo-stats.env.example is auto-marked
+# as a conffile by cargo-deb since it lives under /etc.
+systemd-units = { unit-scripts = "dist", unit-name = "portal-demo-stats", enable = true, start = true, restart-after-upgrade = true }
