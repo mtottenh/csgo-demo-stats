@@ -20,10 +20,10 @@ name = "portal_demo_stats"
 path = "src/lib.rs"
 
 [dependencies]
-# CS2 demo parser (LaihoE/demoparser core). NOTE: its build.rs shells out to
-# `cargo run` in ../csgoproto, whose build.rs does a `git clone` of
-# SteamDatabase/GameTracking-CS2 on first build (needs network once).
-demoparser = { package = "parser", path = "../demoparser/src/parser" }
+# CS2 demo parser — vendored in-tree from LaihoE/demoparser @ v0.41.41 (see
+# vendor/parser + vendor/csgoproto). The vendored build is hermetic: no
+# build-time git clone / codegen (generated protobuf bindings are committed).
+demoparser = { package = "parser", path = "vendor/parser" }
 
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
@@ -45,9 +45,20 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
 
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "parse_demo"
+harness = false
+
 [profile.release]
-# The parser is CPU-bound; keep full optimization but cheap-to-build defaults otherwise.
+# The parser is CPU-bound and its profile (as a path dep) is controlled here.
+# lto + a single codegen unit match upstream's benchmark build and give the
+# parser its full cross-crate inlining (notably csgoproto<->parser).
 debug = false
+lto = true
+codegen-units = 1
 
 # ---------------------------------------------------------------------------
 # cargo-deb packaging (modeled on api/crates/portal-scanner). Build with:

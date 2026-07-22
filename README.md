@@ -48,17 +48,21 @@ Behavior notes:
 cargo build --release
 ```
 
-Caveats on first build: the demo parser's `build.rs` runs `cargo run` in the
-sibling `../demoparser/src/csgoproto` project, whose own build script performs
-a `git clone` of `SteamDatabase/GameTracking-CS2` — so the **first** build
-needs network access and takes several minutes. The parser is a path
-dependency, so the `demoparser` checkout must sit next to this repo:
+The demo parser is **vendored in-tree** under `vendor/parser` + `vendor/csgoproto`
+(from LaihoE/demoparser @ v0.41.41). The build is self-contained and hermetic —
+no sibling checkout, no build-time `git clone` of `SteamDatabase/GameTracking-CS2`,
+no network. The generated protobuf bindings are committed; see
+`vendor/REGENERATING.md` for provenance, the local performance patches
+(`PARSE_OPTIMIZATIONS.md`), and how to bump to a newer upstream.
 
+### Benchmarking
+
+```bash
+cargo bench --bench parse_demo                        # end-to-end, rayon MT (as shipped)
+RAYON_NUM_THREADS=1 cargo bench --bench parse_demo    # single-threaded (per-core decode)
+BENCH_DEMO=/path/to/match.dem cargo bench --bench parse_demo
 ```
-community_gaming/
-├── demoparser/
-└── demo-stats-service/   (this repo)
-```
+Defaults to the `testdata/` demo, else `vendor/parser/test_demo.dem` (both gitignored).
 
 ## Testing
 
