@@ -14,43 +14,30 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      # The service lives in demo-stats-service/ with the parser as a
-      # SIBLING path dependency (../demoparser/src/parser), so both
-      # checkouts go under a common workspace directory.
+      # The parser is vendored in-tree (vendor/parser + vendor/csgoproto), so
+      # this is a single self-contained checkout — no sibling demoparser clone,
+      # and no build-time network (the generated protobuf bindings are
+      # committed; see vendor/REGENERATING.md).
       - uses: actions/checkout@v4
-        with:
-          path: demo-stats-service
-
-      - uses: actions/checkout@v4
-        with:
-          repository: LaihoE/demoparser
-          # Pinned to the commit the service is developed against
-          # (tag 0.41.1). Bump deliberately.
-          ref: edc8b46008fb1e429cd43fd21d7306ff7df4ff9d
-          path: demoparser
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.88"
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: demo-stats-service
 
-      # csgoproto's build.rs clones SteamDatabase/GameTracking-CS2 at build
-      # time (network required — available on hosted runners).
       - name: Build
-        working-directory: demo-stats-service
         run: cargo build --locked
 
       - name: Unit + schema tests
-        working-directory: demo-stats-service
         # Real-demo tests are #[ignore] (the .dem.bz2 fixtures are not in
         # the repo); unit + schema-conformance tests run here.
         run: cargo test --locked
 
+      - name: Bench compiles
+        run: cargo bench --bench parse_demo --no-run
+
       - name: fmt + clippy
-        working-directory: demo-stats-service
         run: |
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings

@@ -18,44 +18,29 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      # The service lives in demo-stats-service/ with the parser as a SIBLING
-      # path dependency (../demoparser/src/parser), so both checkouts go under
-      # a common workspace directory.
+      # Parser is vendored in-tree — single checkout, no sibling demoparser
+      # clone, no build-time network (see vendor/REGENERATING.md).
       - uses: actions/checkout@v4
         with:
-          path: demo-stats-service
           ref: ${{ inputs.ref || github.ref }}
-
-      - uses: actions/checkout@v4
-        with:
-          repository: LaihoE/demoparser
-          # Pinned to the commit the service is developed against
-          # (tag 0.41.1). Bump deliberately.
-          ref: edc8b46008fb1e429cd43fd21d7306ff7df4ff9d
-          path: demoparser
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.88"
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: demo-stats-service
 
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
 
-      # csgoproto's build.rs clones SteamDatabase/GameTracking-CS2 at build
-      # time (network required — available on hosted runners). cargo-deb runs
-      # a release build then packages per [package.metadata.deb].
+      # cargo-deb runs a release build then packages per [package.metadata.deb].
       - name: Build deb
-        working-directory: demo-stats-service
         run: cargo deb
 
       - uses: actions/upload-artifact@v4
         with:
           name: portal-demo-stats-deb
-          path: demo-stats-service/target/debian/*.deb
+          path: target/debian/*.deb
           if-no-files-found: error
 
       # Creates the release if it doesn't exist yet (a tag push is usually the
@@ -65,5 +50,5 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: demo-stats-service/target/debian/*.deb
+          files: target/debian/*.deb
           fail_on_unmatched_files: true
