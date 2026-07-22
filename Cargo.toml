@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
+repository = "https://github.com/mtottenh/csgo-demo-stats"
 description = "Self-hosted CS2 demo stats HTTP service (replacement for the external demos.cs210mans.uk service)"
 
 [[bin]]
