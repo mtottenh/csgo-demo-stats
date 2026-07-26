@@ -10,3 +10,4 @@ pub mod parse;
 pub mod s3;
 pub mod scanner;
 pub mod schema;
+pub mod telemetry;

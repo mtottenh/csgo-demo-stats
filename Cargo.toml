@@ -1,6 +1,6 @@
 [package]
 name = "portal-demo-stats"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -40,6 +40,10 @@ sha2 = "0.10"
 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Prometheus metrics on a loopback listener (METRICS_ADDR, empty = disabled)
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.17", default-features = false, features = ["http-listener"] }
 
 # Optional S3 demo source (runtime-optional: only used when DEMO_STATS_S3_BUCKET is set)
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio", "rustls"] }

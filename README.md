@@ -32,6 +32,7 @@ workspace) so the heavy demo-parser dependency doesn't slow the portal's CI.
 | `DEMO_STATS_S3_REGION` | `us-east-1` | S3 region. |
 | `DEMO_STATS_S3_PREFIX` | empty | Key prefix to list under. |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | unset | S3 credentials (standard AWS env vars). |
+| `METRICS_ADDR` | unset | Loopback Prometheus exporter address (e.g. `127.0.0.1:9466`); empty/unset disables it. Serves `GET /metrics`. |
 | `RUST_LOG` | `portal_demo_stats=info` | Log filtering. |
 
 Behavior notes:
