@@ -102,18 +102,18 @@ jobs:
           dpkg-query -W portal-demo-stats
           test -x /usr/bin/portal-demo-stats
           getent passwd portal
-          test -f /etc/portal/demo-stats.env
-          test -d /var/lib/portal-demo-stats/demos
+          sudo test -f /etc/portal/demo-stats.env
+          sudo test -d /var/lib/portal-demo-stats/demos
           systemctl is-enabled portal-demo-stats
 
       - name: Purge is clean
         run: |
           set -x
           sudo dpkg --purge portal-demo-stats
-          ! test -e /etc/portal/demo-stats.env
+          ! sudo test -e /etc/portal/demo-stats.env
           ! getent passwd portal
           # data dir survives purge by design (parsed stats may be wanted)
-          test -d /var/lib/portal-demo-stats
+          sudo test -d /var/lib/portal-demo-stats
 
   # Attach to the GitHub release only after the smoke install passed.
   # softprops creates the release if the tag push is the first sighting.
