@@ -13,8 +13,18 @@ on:
 permissions:
   contents: write   # create/upload the release
 
+# One build per ref at a time; never cancel a release build midway.
+concurrency:
+  group: build-deb-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  deb:
+  # A tag on a broken commit must not publish a deb.
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -30,25 +40,97 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The deb version comes from Cargo.toml, NOT the tag — a mismatched
+      # tag would silently publish a differently-versioned deb and
+      # `just deploy-demo-stats-release vX.Y.Z` would install the wrong
+      # thing while reporting success.
+      - name: Tag matches Cargo version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          CARGO_V=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "portal-demo-stats") | .version')
+          if [ "$TAG" != "$CARGO_V" ]; then
+            echo "::error::tag v$TAG != Cargo.toml version $CARGO_V — bump the version, re-tag, and push again"
+            exit 1
+          fi
+
       - name: Install cargo-deb
         run: cargo install cargo-deb --locked
 
-      # cargo-deb runs a release build then packages per [package.metadata.deb].
+      - name: Build release binary
+        run: cargo build --release --locked
+
       - name: Build deb
-        run: cargo deb
+        run: cargo deb --no-build
+
+      - name: Stage artifacts + checksums
+        run: |
+          mkdir -p out
+          cp target/debian/*.deb out/
+          (cd out && sha256sum *.deb > SHA256SUMS)
+          ls -la out/
 
       - uses: actions/upload-artifact@v4
         with:
           name: portal-demo-stats-deb
-          path: target/debian/*.deb
+          path: out/*
           if-no-files-found: error
 
-      # Creates the release if it doesn't exist yet (a tag push is usually the
-      # first time we see vX.Y.Z) then attaches the deb. Plain `gh release
-      # upload <tag>` fails when the release doesn't already exist.
-      - name: Attach to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  # Install the deb on a clean runner: catches a broken postinst, a unit
+  # shipped without enable hooks (the silent cargo-deb unit-scripts trap),
+  # and an unseeded env file.
+  smoke:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          files: target/debian/*.deb
+          name: portal-demo-stats-deb
+          path: out
+
+      - name: Checksums verify
+        run: cd out && sha256sum -c SHA256SUMS
+
+      - name: Install
+        run: sudo apt-get install -y ./out/portal-demo-stats_*.deb
+
+      - name: Package sanity
+        run: |
+          set -x
+          dpkg-query -W portal-demo-stats
+          test -x /usr/bin/portal-demo-stats
+          getent passwd portal
+          test -f /etc/portal/demo-stats.env
+          test -d /var/lib/portal-demo-stats/demos
+          systemctl is-enabled portal-demo-stats
+
+      - name: Purge is clean
+        run: |
+          set -x
+          sudo dpkg --purge portal-demo-stats
+          ! test -e /etc/portal/demo-stats.env
+          ! getent passwd portal
+          # data dir survives purge by design (parsed stats may be wanted)
+          test -d /var/lib/portal-demo-stats
+
+  # Attach to the GitHub release only after the smoke install passed.
+  # softprops creates the release if the tag push is the first sighting.
+  release:
+    needs: smoke
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: portal-demo-stats-deb
+          path: out
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/*.deb
+            out/SHA256SUMS
           fail_on_unmatched_files: true
