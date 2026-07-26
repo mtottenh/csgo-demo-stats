@@ -51,7 +51,11 @@ pub async fn sync_new_demos(
                 continue;
             }
             info!("downloading s3://{}/{key}", cfg.bucket);
-            download(client, &cfg.bucket, key, &local).await?;
+            let result = download(client, &cfg.bucket, key, &local).await;
+            let outcome = if result.is_ok() { "ok" } else { "error" };
+            metrics::counter!("portal_demo_stats_s3_fetches_total", "outcome" => outcome)
+                .increment(1);
+            result?;
         }
 
         if resp.is_truncated() == Some(true) {

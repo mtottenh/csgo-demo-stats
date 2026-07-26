@@ -68,6 +68,10 @@ pub async fn run(config: Config, status: std::sync::Arc<SharedStatus>) {
         None => None,
     };
 
+    // Demos land in one directory whether S3-synced or dropped by hand, so
+    // the per-job `source` label reflects how this instance is fed.
+    let source = if s3_client.is_some() { "s3" } else { "local" };
+
     let mut interval =
         tokio::time::interval(std::time::Duration::from_secs(config.scan_interval_secs));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -78,12 +82,14 @@ pub async fn run(config: Config, status: std::sync::Arc<SharedStatus>) {
                 warn!("S3 sync failed: {e}");
             }
         }
-        scan_once(&demos_dir, &stats_dir, &status).await;
+        scan_once(&demos_dir, &stats_dir, &status, source).await;
+        metrics::gauge!("portal_demo_stats_last_success_timestamp_seconds")
+            .set(crate::telemetry::unix_now());
     }
 }
 
 /// One scan pass over the demos directory.
-pub async fn scan_once(demos_dir: &Path, stats_dir: &Path, status: &SharedStatus) {
+pub async fn scan_once(demos_dir: &Path, stats_dir: &Path, status: &SharedStatus, source: &str) {
     let mut entries = match tokio::fs::read_dir(demos_dir).await {
         Ok(e) => e,
         Err(e) => {
@@ -103,8 +109,10 @@ pub async fn scan_once(demos_dir: &Path, stats_dir: &Path, status: &SharedStatus
         }
         let stats_path = stats_dir.join(stats_file_name(&name));
         if tokio::fs::try_exists(&stats_path).await.unwrap_or(false) {
+            metrics::counter!("portal_demo_stats_cache_hits_total").increment(1);
             continue;
         }
+        metrics::counter!("portal_demo_stats_cache_misses_total").increment(1);
         let attempts = {
             let st = status.0.lock().unwrap();
             st.attempts.get(&name).copied().unwrap_or(0)
@@ -124,7 +132,31 @@ pub async fn scan_once(demos_dir: &Path, stats_dir: &Path, status: &SharedStatus
             *st.attempts.entry(name.clone()).or_insert(0) += 1;
         }
         let stats_path = stats_dir.join(stats_file_name(&name));
-        match process_demo(&path, &name, &stats_path).await {
+        let size = tokio::fs::metadata(&path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        // In-flight should be ≤1 by construction (sequential loop); the
+        // gauge exists to ALERT if that assumption ever breaks on the 4 GB
+        // box, so track it around the await rather than assuming.
+        metrics::gauge!("portal_demo_stats_jobs_in_flight").increment(1.0);
+        let start = std::time::Instant::now();
+        let result = process_demo(&path, &name, &stats_path).await;
+        metrics::gauge!("portal_demo_stats_jobs_in_flight").decrement(1.0);
+
+        metrics::histogram!("portal_demo_stats_parse_duration_seconds")
+            .record(start.elapsed().as_secs_f64());
+        metrics::histogram!("portal_demo_stats_parse_bytes").record(size as f64);
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        metrics::counter!(
+            "portal_demo_stats_parse_jobs_total",
+            "outcome" => outcome,
+            "source" => source.to_owned(),
+        )
+        .increment(1);
+
+        match result {
             Ok(()) => {
                 info!("wrote {}", stats_path.display());
                 let mut st = status.0.lock().unwrap();

@@ -14,6 +14,8 @@ async fn main() {
         )
         .init();
 
+    portal_demo_stats::telemetry::install_from_env();
+
     let config = Config::from_env();
     info!(
         "starting portal-demo-stats: port={} data_dir={} interval={}s s3={}",
