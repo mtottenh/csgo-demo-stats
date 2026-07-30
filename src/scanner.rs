@@ -13,14 +13,22 @@ use tracing::{error, info, warn};
 
 const MAX_ATTEMPTS: u32 = 3;
 
+/// File the attempt counters are persisted to, under the data dir.
+const ATTEMPTS_FILE: &str = "parse-attempts.json";
+
 #[derive(Debug, Default)]
 pub struct ScannerStatus {
     /// Stats files present on disk (updated each scan).
     pub parsed: usize,
     /// Demos awaiting parsing (updated each scan).
     pub pending: usize,
-    /// Parse attempts per demo file name (in-memory; failures are not
-    /// retried more than MAX_ATTEMPTS times per process lifetime).
+    /// Parse attempts per demo file name.
+    ///
+    /// Persisted to [`ATTEMPTS_FILE`] and reloaded at startup. It used to live
+    /// only in this map, which meant every restart handed each permanently
+    /// broken demo a fresh three attempts — and since a demo bad enough to kill
+    /// the parser is also a good way to get the service restarted, the retry
+    /// ceiling was effectively no ceiling at all.
     pub attempts: HashMap<String, u32>,
 }
 
@@ -30,6 +38,55 @@ impl ScannerStatus {
             .values()
             .filter(|&&a| a >= MAX_ATTEMPTS)
             .count()
+    }
+}
+
+/// Path the attempt counters live at.
+pub fn attempts_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(ATTEMPTS_FILE)
+}
+
+/// Load persisted attempt counters, if any.
+///
+/// A missing or unreadable file is not an error: the counters are a guard
+/// against wasted work, not a source of truth, so starting from empty is a
+/// safe degradation.
+pub async fn load_attempts(path: &Path) -> HashMap<String, u32> {
+    let Ok(bytes) = tokio::fs::read(path).await else {
+        return HashMap::new();
+    };
+    match serde_json::from_slice::<HashMap<String, u32>>(&bytes) {
+        Ok(map) => {
+            let exhausted = map.values().filter(|&&a| a >= MAX_ATTEMPTS).count();
+            info!(
+                tracked = map.len(),
+                exhausted, "restored demo parse attempt counters"
+            );
+            map
+        }
+        Err(e) => {
+            warn!("ignoring unreadable {}: {e}", path.display());
+            HashMap::new()
+        }
+    }
+}
+
+/// Persist the attempt counters, atomically.
+///
+/// Written after every change rather than on shutdown: a parser that hard-kills
+/// the process is exactly the case this needs to survive, and it never gets to
+/// run a shutdown hook.
+async fn save_attempts(path: &Path, attempts: &HashMap<String, u32>) {
+    let Ok(json) = serde_json::to_vec(attempts) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = tokio::fs::write(&tmp, &json).await {
+        warn!("could not write {}: {e}", tmp.display());
+        return;
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        warn!("could not replace {}: {e}", path.display());
     }
 }
 
@@ -57,6 +114,16 @@ pub async fn run(config: Config, status: std::sync::Arc<SharedStatus>) {
         }
     }
 
+    // Restore attempt counters before the first scan, so a demo that has
+    // already exhausted its budget is not re-attempted just because we
+    // restarted.
+    let attempts_file = attempts_path(&config.data_dir);
+    {
+        let restored = load_attempts(&attempts_file).await;
+        let mut st = status.0.lock().unwrap();
+        st.attempts = restored;
+    }
+
     let s3_client = match &config.s3 {
         Some(s3cfg) => match s3::client(s3cfg).await {
             Ok(c) => Some(c),
@@ -82,14 +149,30 @@ pub async fn run(config: Config, status: std::sync::Arc<SharedStatus>) {
                 warn!("S3 sync failed: {e}");
             }
         }
-        scan_once(&demos_dir, &stats_dir, &status, source).await;
+        scan_once(
+            &demos_dir,
+            &stats_dir,
+            &status,
+            source,
+            Some(&attempts_file),
+        )
+        .await;
         metrics::gauge!("portal_demo_stats_last_success_timestamp_seconds")
             .set(crate::telemetry::unix_now());
     }
 }
 
 /// One scan pass over the demos directory.
-pub async fn scan_once(demos_dir: &Path, stats_dir: &Path, status: &SharedStatus, source: &str) {
+///
+/// `attempts_file` is where the per-demo attempt counters are persisted after
+/// each change; `None` keeps them in memory only (tests).
+pub async fn scan_once(
+    demos_dir: &Path,
+    stats_dir: &Path,
+    status: &SharedStatus,
+    source: &str,
+    attempts_file: Option<&Path>,
+) {
     let mut entries = match tokio::fs::read_dir(demos_dir).await {
         Ok(e) => e,
         Err(e) => {
@@ -127,10 +210,18 @@ pub async fn scan_once(demos_dir: &Path, stats_dir: &Path, status: &SharedStatus
 
     for (path, name) in todo {
         info!("parsing {name}");
-        {
+        // Bank the attempt BEFORE parsing, and flush it to disk. A demo that
+        // hard-kills this process must come back with its attempt already
+        // spent, or it is retried forever across restarts.
+        let snapshot = {
             let mut st = status.0.lock().unwrap();
             *st.attempts.entry(name.clone()).or_insert(0) += 1;
+            st.attempts.clone()
+        };
+        if let Some(file) = attempts_file {
+            save_attempts(file, &snapshot).await;
         }
+
         let stats_path = stats_dir.join(stats_file_name(&name));
         let size = tokio::fs::metadata(&path)
             .await
@@ -159,11 +250,32 @@ pub async fn scan_once(demos_dir: &Path, stats_dir: &Path, status: &SharedStatus
         match result {
             Ok(()) => {
                 info!("wrote {}", stats_path.display());
-                let mut st = status.0.lock().unwrap();
-                st.attempts.remove(&name);
+                let snapshot = {
+                    let mut st = status.0.lock().unwrap();
+                    st.attempts.remove(&name);
+                    st.attempts.clone()
+                };
+                if let Some(file) = attempts_file {
+                    save_attempts(file, &snapshot).await;
+                }
             }
             Err(e) => {
-                error!("failed to parse {name}: {e}");
+                let attempts = status
+                    .0
+                    .lock()
+                    .unwrap()
+                    .attempts
+                    .get(&name)
+                    .copied()
+                    .unwrap_or(0);
+                if attempts >= MAX_ATTEMPTS {
+                    error!(
+                        "failed to parse {name} after {attempts} attempts, giving up \
+                         permanently (delete its entry from {ATTEMPTS_FILE} to retry): {e}"
+                    );
+                } else {
+                    error!("failed to parse {name} (attempt {attempts}/{MAX_ATTEMPTS}): {e}");
+                }
             }
         }
     }
@@ -246,4 +358,58 @@ pub async fn process_demo(
         .await
         .map_err(|e| format!("rename: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A demo that has exhausted its budget must stay exhausted across a
+    /// restart. Before the counters were persisted, restarting handed every
+    /// permanently-broken demo three fresh attempts — and a demo bad enough to
+    /// take the parser down is also a good way to cause the restart.
+    #[tokio::test]
+    async fn attempt_counters_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("demo-stats-attempts-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = attempts_path(&dir);
+
+        let mut attempts = HashMap::new();
+        attempts.insert("broken.dem".to_string(), MAX_ATTEMPTS);
+        attempts.insert("flaky.dem".to_string(), 1);
+        save_attempts(&path, &attempts).await;
+
+        let restored = load_attempts(&path).await;
+        assert_eq!(restored.get("broken.dem"), Some(&MAX_ATTEMPTS));
+        assert_eq!(restored.get("flaky.dem"), Some(&1));
+
+        let status = ScannerStatus {
+            attempts: restored,
+            ..Default::default()
+        };
+        assert_eq!(
+            status.failed(),
+            1,
+            "only the exhausted demo counts as permanently failed"
+        );
+
+        tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+
+    /// Losing or corrupting the file degrades to "start counting again", never
+    /// to a crash: the counters guard against wasted work, they are not a
+    /// source of truth.
+    #[tokio::test]
+    async fn missing_or_corrupt_attempts_file_is_not_fatal() {
+        let dir = std::env::temp_dir().join(format!("demo-stats-corrupt-{}", std::process::id()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let path = attempts_path(&dir);
+
+        assert!(load_attempts(&path).await.is_empty(), "missing file");
+
+        tokio::fs::write(&path, b"{not json").await.unwrap();
+        assert!(load_attempts(&path).await.is_empty(), "corrupt file");
+
+        tokio::fs::remove_dir_all(&dir).await.ok();
+    }
 }
