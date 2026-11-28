@@ -1,7 +1,8 @@
 The code under vendor/parser and vendor/csgoproto is vendored from
 LaihoE/demoparser (https://github.com/LaihoE/demoparser) at commit ba39cc4
 (tag v0.41.41) and is distributed under the upstream MIT license reproduced
-below. See vendor/REGENERATING.md for the local modifications.
+below. See vendor/REGENERATING.md for the local modifications,
+including backports of upstream commits 4ba136a and 4f4b07d.
 
 ---
 

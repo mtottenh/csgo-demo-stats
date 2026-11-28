@@ -64,7 +64,7 @@ fn main() {
     }
     println!("players:    {}", stats.player_summaries.len());
     let mut players: Vec<_> = stats.player_summaries.values().collect();
-    players.sort_by(|a, b| b.kills.cmp(&a.kills));
+    players.sort_by_key(|p| std::cmp::Reverse(p.kills));
     println!(
         "{:<20} {:>4} {:>4} {:>4} {:>5} {:>6} {:>4} {:>6} team",
         "name", "K", "D", "A", "HS", "DMG", "UD", "ADR"

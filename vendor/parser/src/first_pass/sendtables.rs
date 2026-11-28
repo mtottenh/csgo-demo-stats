@@ -231,8 +231,26 @@ impl<'a> FirstPassParser<'a> {
         if field.encoder == "qangle_precise" {
             field.decoder = QanglePresDecoder;
         }
+        // [demo-stats local patch, backport of upstream 4ba136a / #375]
+        // CS2 14197 (2026-11-11) sends 8-bit fields (uint8, int8, 8-bit enums, also inside
+        // arrays and vectors) with the "fixed8" encoder: one raw byte instead of a varint.
+        // Only the element decoder changes; vector lengths stay varints (VectorField always uses UnsignedDecoder).
+        if field.encoder == "fixed8" {
+            field.decoder = fixed8_decoder(&field.decoder);
+        }
         field.field_type = ft;
         Ok(field)
+    }
+}
+
+/// [demo-stats local patch] Decoder for a field sent with the "fixed8" encoder, given the
+/// decoder its type would otherwise get. Upstream inlines this match; it is a function here
+/// so `tests/parser_decoders.rs` in the root crate can cover it.
+pub fn fixed8_decoder(decoder: &Decoder) -> Decoder {
+    match decoder {
+        SignedDecoder => Fixed8SignedDecoder,
+        Unsigned64Decoder => Fixed8Unsigned64Decoder,
+        _ => Fixed8Decoder,
     }
 }
 
@@ -635,6 +653,8 @@ impl ConstructorField {
                     "CNetworkedQuantizedFloat" => self.find_float_decoder(qf_map),
                     "CStrongHandle" => self.find_uint_decoder(),
                     "CEntityHandle" => self.find_uint_decoder(),
+                    // [demo-stats local patch, backport of upstream 4f4b07d / #382]
+                    "ResourceId_t" => self.find_uint_decoder(),
                     _ => {
                         let name = if let Some(generic_type) = &self.field_type.generic_type {
                             generic_type.base_type.as_str()
