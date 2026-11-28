@@ -43,6 +43,21 @@ Kept byte-for-byte identical **except**:
      of a heap `Vec` per `Fixed64` decode.
    - `Bitreader::read_string`: pre-sized scratch + single allocation.
 
+5. **Local backports of upstream CS2 format fixes** (needed for demos from CS2
+   build 14197, 2026-11-11, and later; without them every such demo fails with
+   `EntityNotFound` because the entity bitstream goes out of step). Marked
+   `[demo-stats local patch]` in the source; covered by
+   `tests/parser_decoders.rs` in the root crate. **Drop them on a bump to an
+   upstream rev that contains both commits:**
+   - upstream `4ba136a` (#375), "fixed8" encoder: `Decoder::Fixed8Decoder`,
+     `Fixed8SignedDecoder`, `Fixed8Unsigned64Decoder` in
+     `second_pass/decoder.rs`, applied in `first_pass/sendtables.rs`
+     `generate_field_data`. Upstream inlines the remap; we put it in
+     `pub fn fixed8_decoder` so the root crate can test it.
+   - upstream `4f4b07d` (#382), `"ResourceId_t" => self.find_uint_decoder()`
+     in `ConstructorField::find_decoder` (64-bit resource hashes such as
+     `CDynamicProp.m_primaryGraphId` were read as 32-bit varints).
+
 ## Bumping to a newer upstream
 
 ```bash
@@ -62,6 +77,8 @@ rm -f vendor/parser/build.rs vendor/csgoproto/build.rs \
 
 # Re-apply the Tier-1 patches (item 4) — or drop them if upstream has landed
 # equivalents; verify with the golden output + the parse_demo bench.
+# Drop the item 5 backports if <REV> contains 4ba136a and 4f4b07d (keep or port
+# tests/parser_decoders.rs accordingly).
 
 # Verify: output unchanged + it still builds.
 cargo test --test real_demo -- --ignored --nocapture   # golden invariants

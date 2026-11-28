@@ -414,8 +414,7 @@ fn aggregate(
         round_start_ticks
             .iter()
             .copied()
-            .filter(|&t| t > lo && t <= hi)
-            .next_back()
+            .rfind(|&t| t > lo && t <= hi)
             .unwrap_or(if round_idx == 0 { 0 } else { lo })
     };
 
