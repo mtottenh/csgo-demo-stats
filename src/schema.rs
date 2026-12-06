@@ -7,7 +7,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCHEMA_VERSION: i32 = 3;
+/// 4: `PlayerSummary.rounds_played` (per player, tick-sampled), `adr` is
+/// computed over it, and players with no rounds played are omitted.
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// Top-level stats document served as `{demo}.dem.stats.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +103,13 @@ pub struct PlayerSummary {
     pub flash_assists: i32,
     pub damage_dealt: i32,
     pub utility_damage: i32,
+    /// Live (non-warmup) rounds this player took part in: rounds where their
+    /// pawn was on T or CT at the round's freeze-end tick (its `round_start`
+    /// tick when the demo has no `round_freeze_end`). Players with 0 are
+    /// omitted from the output. Consumers treat a missing field as "every
+    /// round of the map" (schema_version <= 3 output).
+    pub rounds_played: i32,
+    /// `damage_dealt / rounds_played` (0 when no rounds played).
     pub adr: f64,
     pub hs_percentage: f64,
     pub wallbangs: i32,

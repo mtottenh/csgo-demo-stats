@@ -8,7 +8,7 @@ storage), parses CS2 GOTV demos (`.dem` / `.dem.bz2`) with the
 [LaihoE demoparser](https://github.com/LaihoE/demoparser) core, aggregates
 match statistics, and serves them as JSON in the exact schema the portal's
 `portal-plugins` crate deserializes
-(`api/crates/portal-plugins/src/games/cs2/demo_stats.rs`, `schema_version: 3`).
+(`api/crates/portal-plugins/src/games/cs2/demo_stats.rs`, `schema_version: 4`).
 
 This is deliberately a standalone cargo project (not part of the `api`
 workspace) so the heavy demo-parser dependency doesn't slow the portal's CI.
@@ -38,6 +38,25 @@ workspace) so the heavy demo-parser dependency doesn't slow the portal's CI.
 Behavior notes:
 
 - Parsing is CPU-heavy and runs one demo at a time on the blocking pool.
+  Each demo takes two parser passes: the game events, then a sample of every
+  player's `team_num` at one tick per live round.
+- **Rounds played** (`schema_version` 4, since 0.3.0): each player's
+  `rounds_played` counts the live (non-warmup) rounds in which their pawn was on
+  T or CT at the round's `round_freeze_end` tick (its `round_start` tick
+  when there is no freeze-end event). A disconnected player has no pawn, so
+  they are not counted for rounds they missed. `adr` is
+  `damage_dealt / rounds_played`. Players with **0** rounds played, for example
+  someone who was only present in warmup, are **omitted** from the output
+  (`player_summaries` and every round's `player_states` / `player_stats`)
+  instead of being emitted with a marker. Consumers that ignore
+  `rounds_played` still never credit them with a map or a lineup slot. If the
+  tick sample is missing for a round, or the sampling pass fails, every
+  player is credited with that round, which was the behaviour before 0.3.0.
+  The failure is logged at warn.
+- Upgrading does not re-parse demos that already have a stats file. To
+  re-parse, move the old `stats/*.dem.stats.json` out of the stats directory.
+  The portal-side procedure is in the API repo at
+  `docs/runbooks/reparse-demos-rounds-played.md`.
 - Stats files are written atomically (tmp + rename); nothing is written on
   parse failure. A failing demo is retried at most 3 times per process
   lifetime and then reported in `/health` as `failed`.

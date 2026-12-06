@@ -4,13 +4,15 @@
 //! event stream into the portal's `DemoStats` JSON schema.
 
 use crate::schema::*;
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use demoparser::first_pass::parser_settings::{rm_user_friendly_names, ParserInputs};
+use demoparser::first_pass::prop_controller::{STEAMID_ID, TICK_ID};
 use demoparser::parse_demo::{DemoOutput, Parser, ParsingMode};
 use demoparser::second_pass::game_events::GameEvent;
 use demoparser::second_pass::parser_settings::create_huffman_lookup_table;
-use demoparser::second_pass::variants::Variant;
+use demoparser::second_pass::parser_settings::PlayerEndMetaData;
+use demoparser::second_pass::variants::{VarVec, Variant};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -218,7 +220,7 @@ fn attacker_was_blind(ev: &GameEvent, blind: &BlindTracker, attacker: u64) -> bo
 // Aggregation
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
     T,
     Ct,
@@ -266,13 +268,64 @@ struct RegisteredPlayer {
 ///   when applicable (used for team names, match date and match id).
 /// * `fallback_date` — used when the filename carries no timestamp
 ///   (typically the file's mtime).
+///
+/// Two parser passes: the first collects the game-event stream; the second
+/// samples every player's `team_num` at one tick per live round (see
+/// [`LiveRound::sample_tick`]) so `rounds_played` counts the rounds each player
+/// was actually on a team for. The parser cannot collect tick data and game
+/// events in one pass, and the sample ticks are only known from the events.
 pub fn parse_demo_stats(
     demo_bytes: &[u8],
     original_file_name: &str,
     fallback_date: DateTime<Utc>,
 ) -> Result<DemoStats, String> {
     let huf = create_huffman_lookup_table();
+    let output = parse_events(demo_bytes, &huf)?;
 
+    let map_name = output
+        .header
+        .as_ref()
+        .and_then(|h| h.get("map_name").cloned())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let mut events: Vec<&GameEvent> = output.game_events.iter().collect();
+    events.sort_by_key(|e| e.tick);
+    let rounds = live_rounds(&events)?;
+
+    let mut sample_ticks: Vec<i32> = rounds.iter().filter_map(|r| r.sample_tick).collect();
+    sample_ticks.sort_unstable();
+    sample_ticks.dedup();
+    let on_team = if sample_ticks.is_empty() {
+        OnTeamSamples::default()
+    } else {
+        match sample_on_team(demo_bytes, &huf, &sample_ticks) {
+            Ok(samples) => samples,
+            Err(e) => {
+                // Degrade to the pre-0.3 behaviour (every registered player
+                // credited with every round) rather than failing the demo.
+                tracing::warn!(
+                    "{original_file_name}: per-round team sampling failed, \
+                     crediting every player with every round: {e}"
+                );
+                OnTeamSamples::default()
+            }
+        }
+    };
+
+    aggregate(
+        map_name,
+        &output.player_md,
+        &events,
+        &rounds,
+        &on_team,
+        original_file_name,
+        fallback_date,
+    )
+}
+
+/// First pass: the game-event stream (with `team_num` attached to each
+/// event's players) plus end-of-match player metadata.
+fn parse_events(demo_bytes: &[u8], huf: &[(u8, u8)]) -> Result<DemoOutput, String> {
     // The parser core wants REAL prop names (e.g. "CCSPlayerPawn.m_iTeamNum");
     // rm_user_friendly_names translates the friendly names ("team_num"), and
     // real_name_to_og_name maps them back so event fields keep the friendly
@@ -296,6 +349,7 @@ pub fn parse_demo_stats(
         real_name_to_og_name.insert(real.clone(), friendly.clone());
     }
 
+    let huf = huf.to_vec();
     let settings = ParserInputs {
         wanted_player_props: real_player_props,
         wanted_events: vec![
@@ -305,6 +359,7 @@ pub fn parse_demo_stats(
             "bomb_planted".to_string(),
             "bomb_defused".to_string(),
             "round_start".to_string(),
+            "round_freeze_end".to_string(),
             "round_end".to_string(),
         ],
         wanted_other_props: real_other_props,
@@ -323,29 +378,206 @@ pub fn parse_demo_stats(
         huffman_lookup_table: &huf,
     };
     let mut parser = Parser::new(settings, ParsingMode::Normal);
-    let output: DemoOutput = parser
+    parser
         .parse_demo(demo_bytes)
-        .map_err(|e| format!("demo parse failed: {e:?}"))?;
+        .map_err(|e| format!("demo parse failed: {e:?}"))
+}
 
-    aggregate(&output, original_file_name, fallback_date)
+/// Steam IDs (real players only) whose pawn was on T or CT, per sampled tick.
+type OnTeamSamples = AHashMap<i32, AHashSet<u64>>;
+
+/// Second pass: every player's `team_num` at exactly `ticks`, reduced to the
+/// set of real players on T (2) or CT (3) at each tick.
+///
+/// `team_num` is the PAWN's `m_iTeamNum`; a player who has disconnected has
+/// no pawn, so reads as absent rather than as their last team.
+fn sample_on_team(
+    demo_bytes: &[u8],
+    huf: &[(u8, u8)],
+    ticks: &[i32],
+) -> Result<OnTeamSamples, String> {
+    let friendly = vec!["team_num".to_string()];
+    let real =
+        rm_user_friendly_names(&friendly).map_err(|e| format!("bad player prop name: {e:?}"))?;
+    let team_prop_name = real
+        .first()
+        .cloned()
+        .ok_or_else(|| "team_num did not resolve to a prop".to_string())?;
+    let mut real_name_to_og_name = AHashMap::default();
+    real_name_to_og_name.insert(team_prop_name.clone(), "team_num".to_string());
+
+    let huf = huf.to_vec();
+    let settings = ParserInputs {
+        wanted_player_props: real,
+        // No events: the parser only collects tick rows when none are wanted.
+        wanted_events: vec![],
+        wanted_other_props: vec![],
+        wanted_players: vec![],
+        wanted_ticks: ticks.to_vec(),
+        wanted_prop_states: AHashMap::default(),
+        real_name_to_og_name,
+        parse_ents: true,
+        parse_projectiles: false,
+        parse_grenades: false,
+        only_header: false,
+        list_props: false,
+        only_convars: false,
+        order_by_steamid: false,
+        fallback_bytes: None,
+        huffman_lookup_table: &huf,
+    };
+    let mut parser = Parser::new(settings, ParsingMode::Normal);
+    let output = parser
+        .parse_demo(demo_bytes)
+        .map_err(|e| format!("tick sample parse failed: {e:?}"))?;
+
+    let team_id = output
+        .prop_controller
+        .prop_infos
+        .iter()
+        .find(|p| p.prop_name == team_prop_name || p.prop_friendly_name == "team_num")
+        .map(|p| p.id)
+        .ok_or_else(|| "team_num column missing from tick output".to_string())?;
+    let column = |id: u32| -> Result<&VarVec, String> {
+        output
+            .df
+            .get(&id)
+            .and_then(|c| c.data.as_ref())
+            .ok_or_else(|| format!("prop column {id} missing from tick output"))
+    };
+    let (ticks_col, sids_col, teams_col) =
+        match (column(TICK_ID)?, column(STEAMID_ID)?, column(team_id)?) {
+            (VarVec::I32(t), VarVec::U64(s), team) => (t, s, team),
+            _ => return Err("unexpected tick/steamid column types".to_string()),
+        };
+    let team_at = |i: usize| -> Option<i64> {
+        match teams_col {
+            VarVec::I32(v) => v.get(i).copied().flatten().map(i64::from),
+            VarVec::U32(v) => v.get(i).copied().flatten().map(i64::from),
+            VarVec::U64(v) => v
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(|x| i64::try_from(x).ok()),
+            _ => None,
+        }
+    };
+
+    let mut samples = OnTeamSamples::default();
+    for (i, (tick, sid)) in ticks_col.iter().zip(sids_col).enumerate() {
+        let (Some(tick), Some(sid)) = (*tick, *sid) else {
+            continue;
+        };
+        // Every wanted tick gets an entry, so a tick with players but none on
+        // a team is distinguishable from a tick the parser never produced.
+        let on_team = samples.entry(tick).or_default();
+        if sid >= STEAMID64_MIN && matches!(team_at(i), Some(2 | 3)) {
+            on_team.insert(sid);
+        }
+    }
+    Ok(samples)
+}
+
+/// One live (non-warmup) round, in order.
+#[derive(Debug, Clone, PartialEq)]
+struct LiveRound {
+    /// Tick of the round's (non-warmup) `round_end`.
+    end_tick: i32,
+    winner: Side,
+    /// Tick of the round's `round_start` (event_time fallback); falls back to
+    /// the previous round's end tick (0 for the first round).
+    start_tick: i32,
+    /// Tick at which the players taking part in the round are sampled: the
+    /// round's last non-warmup `round_freeze_end`, else its `round_start`.
+    /// `None` when the round has neither event (then everyone is credited).
+    sample_tick: Option<i32>,
+}
+
+/// Live rounds from the (tick-sorted) event stream.
+///
+/// The parser synthesizes `round_end` events (winner = "T"/"CT"); warmup
+/// restarts either carry no winner or are flagged as warmup. A round's window
+/// is `(previous round end, this round end]`.
+fn live_rounds(events: &[&GameEvent]) -> Result<Vec<LiveRound>, String> {
+    let round_ends: Vec<(i32, Side)> = events
+        .iter()
+        .filter(|e| e.name == "round_end" && !is_warmup(e))
+        .filter_map(|e| {
+            let side = Side::from_str(&field_str(e, "winner")?)?;
+            Some((e.tick, side))
+        })
+        .collect();
+    if round_ends.is_empty() {
+        return Err("no completed rounds found in demo".to_string());
+    }
+    let ticks_of = |name: &str| -> Vec<i32> {
+        events
+            .iter()
+            .filter(|e| e.name == name && !is_warmup(e))
+            .map(|e| e.tick)
+            .collect()
+    };
+    let round_start_ticks = ticks_of("round_start");
+    let freeze_end_ticks = ticks_of("round_freeze_end");
+
+    let mut prev_end: Option<i32> = None;
+    let mut rounds = Vec::with_capacity(round_ends.len());
+    for (end_tick, winner) in round_ends {
+        let lo = prev_end.unwrap_or(i32::MIN);
+        let in_window = |t: &i32| *t > lo && *t <= end_tick;
+        let start = round_start_ticks.iter().copied().rfind(in_window);
+        let freeze_end = freeze_end_ticks.iter().copied().rfind(in_window);
+        rounds.push(LiveRound {
+            end_tick,
+            winner,
+            start_tick: start.unwrap_or(prev_end.unwrap_or(0)),
+            sample_tick: freeze_end.or(start),
+        });
+        prev_end = Some(end_tick);
+    }
+    Ok(rounds)
+}
+
+/// Rounds each registered player took part in.
+///
+/// A round counts for a player when they were on T or CT at the round's
+/// sample tick. A round with no usable sample (no sample tick, or the tick
+/// missing / empty in `on_team`) credits every registered player — the
+/// pre-0.3 behaviour — so a sampling gap never drops a real player.
+fn rounds_played_per_player(
+    rounds: &[LiveRound],
+    on_team: &OnTeamSamples,
+    registered: impl IntoIterator<Item = u64>,
+) -> AHashMap<u64, i32> {
+    let mut played: AHashMap<u64, i32> = registered.into_iter().map(|sid| (sid, 0)).collect();
+    for round in rounds {
+        let present = round
+            .sample_tick
+            .and_then(|t| on_team.get(&t))
+            .filter(|set| !set.is_empty());
+        for (sid, n) in played.iter_mut() {
+            if present.is_none_or(|set| set.contains(sid)) {
+                *n += 1;
+            }
+        }
+    }
+    played
 }
 
 fn aggregate(
-    output: &DemoOutput,
+    map_name: String,
+    player_md: &[PlayerEndMetaData],
+    events: &[&GameEvent],
+    live: &[LiveRound],
+    on_team: &OnTeamSamples,
     original_file_name: &str,
     fallback_date: DateTime<Utc>,
 ) -> Result<DemoStats, String> {
-    let map_name = output
-        .header
-        .as_ref()
-        .and_then(|h| h.get("map_name").cloned())
-        .unwrap_or_else(|| "unknown".to_string());
-
     // ---- Player registry (from end-of-match metadata) --------------------
     // group 0 = CT at match end (engine team 3), group 1 = T at match end.
     let mut end_team: AHashMap<u64, i32> = AHashMap::default();
     let mut names: AHashMap<u64, String> = AHashMap::default();
-    for md in &output.player_md {
+    for md in player_md {
         let Some(sid) = md.steamid else { continue };
         if sid < STEAMID64_MIN {
             continue;
@@ -360,12 +592,8 @@ fn aggregate(
         }
     }
 
-    // ---- Sort events by tick ---------------------------------------------
-    let mut events: Vec<&GameEvent> = output.game_events.iter().collect();
-    events.sort_by_key(|e| e.tick);
-
     // Recover names for players that miss end-of-match metadata.
-    for ev in &events {
+    for ev in events {
         for prefix in ["user", "attacker", "assister"] {
             if let Some(sid) = prefixed_steamid(ev, prefix) {
                 if let Some(n) = field_str(ev, &format!("{prefix}_name")) {
@@ -376,27 +604,11 @@ fn aggregate(
     }
 
     // ---- Round boundaries -------------------------------------------------
-    // The parser synthesizes `round_end` events (winner = "T"/"CT"); warmup
-    // restarts either carry no winner or are flagged as warmup.
-    let round_ends: Vec<(&GameEvent, Side)> = events
-        .iter()
-        .filter(|e| e.name == "round_end" && !is_warmup(e))
-        .filter_map(|e| {
-            let side = Side::from_str(&field_str(e, "winner")?)?;
-            Some((*e, side))
-        })
-        .collect();
-    if round_ends.is_empty() {
+    if live.is_empty() {
         return Err("no completed rounds found in demo".to_string());
     }
-    let end_ticks: Vec<i32> = round_ends.iter().map(|(e, _)| e.tick).collect();
-    let n_rounds = round_ends.len();
-
-    let round_start_ticks: Vec<i32> = events
-        .iter()
-        .filter(|e| e.name == "round_start" && !is_warmup(e))
-        .map(|e| e.tick)
-        .collect();
+    let end_ticks: Vec<i32> = live.iter().map(|r| r.end_tick).collect();
+    let n_rounds = live.len();
 
     // Round index for an event tick: first round whose end tick >= tick.
     let round_of = |tick: i32| -> Option<usize> {
@@ -404,19 +616,7 @@ fn aggregate(
         (idx < n_rounds).then_some(idx)
     };
     // Tick the round started at (for event_time fallback).
-    let start_tick_of = |round_idx: usize| -> i32 {
-        let lo = if round_idx == 0 {
-            i32::MIN
-        } else {
-            end_ticks[round_idx - 1]
-        };
-        let hi = end_ticks[round_idx];
-        round_start_ticks
-            .iter()
-            .copied()
-            .rfind(|&t| t > lo && t <= hi)
-            .unwrap_or(if round_idx == 0 { 0 } else { lo })
-    };
+    let start_tick_of = |round_idx: usize| -> i32 { live[round_idx].start_tick };
 
     // ---- Team grouping ----------------------------------------------------
     // Sides swap at halftime (and in OT), so a player's absolute team number
@@ -425,7 +625,7 @@ fn aggregate(
     // players who left mid-match still group correctly. The mentions also
     // feed the per-round side vote below.
     let mut mentions: Vec<(usize, u64, Side)> = Vec::new(); // (round, steamid, side)
-    for ev in &events {
+    for ev in events {
         if is_warmup(ev)
             || !matches!(
                 ev.name.as_str(),
@@ -677,7 +877,7 @@ fn aggregate(
         }
     };
 
-    for ev in &events {
+    for ev in events {
         if is_warmup(ev) {
             continue;
         }
@@ -871,9 +1071,25 @@ fn aggregate(
         }
     }
 
+    // ---- Rounds played ----------------------------------------------------
+    // Per player, the live rounds they were on T/CT for at the round's sample
+    // tick (see `rounds_played_per_player`). A player with ZERO rounds played
+    // (warmup-only, or joined and left between rounds) is omitted from the
+    // output entirely — summaries and per-round maps — rather than emitted
+    // with a marker: consumers then never credit them with a map or a lineup
+    // slot, and older consumers that ignore `rounds_played` get it right too.
+    let rounds_played = rounds_played_per_player(live, on_team, players.keys().copied());
+    let in_output = |sid: &u64| rounds_played.get(sid).copied().unwrap_or(0) > 0;
+    summaries.retain(|sid, _| in_output(sid));
+
     // ---- Derived summary fields ------------------------------------------
-    for s in summaries.values_mut() {
-        s.adr = round2(f64::from(s.damage_dealt) / n_rounds as f64);
+    for (sid, s) in summaries.iter_mut() {
+        s.rounds_played = rounds_played.get(sid).copied().unwrap_or(0);
+        s.adr = if s.rounds_played > 0 {
+            round2(f64::from(s.damage_dealt) / f64::from(s.rounds_played))
+        } else {
+            0.0
+        };
         s.hs_percentage = if s.kills > 0 {
             round2(f64::from(s.headshot_kills) / f64::from(s.kills) * 100.0)
         } else {
@@ -885,6 +1101,7 @@ fn aggregate(
     // ---- Rounds -----------------------------------------------------------
     let player_states: BTreeMap<String, PlayerState> = players
         .iter()
+        .filter(|(sid, _)| in_output(sid))
         .map(|(&sid, p)| {
             (
                 sid.to_string(),
@@ -900,7 +1117,8 @@ fn aggregate(
 
     let mut score = [0i32, 0i32]; // by group
     let mut rounds = Vec::with_capacity(n_rounds);
-    for (idx, (_, winner_side)) in round_ends.iter().enumerate() {
+    for (idx, round) in live.iter().enumerate() {
+        let winner_side = &round.winner;
         let winner_group = if side_of_group(0, idx) == *winner_side {
             0
         } else {
@@ -915,6 +1133,7 @@ fn aggregate(
         let stats = &round_stats[idx];
         let player_stats: BTreeMap<String, RoundPlayerStats> = players
             .keys()
+            .filter(|sid| in_output(sid))
             .map(|&sid| {
                 (
                     sid.to_string(),
@@ -980,6 +1199,228 @@ mod tests {
 
     const SID_A: u64 = STEAMID64_MIN + 1;
     const SID_B: u64 = STEAMID64_MIN + 2;
+
+    const SID_C: u64 = STEAMID64_MIN + 3;
+    const SID_D: u64 = STEAMID64_MIN + 4;
+
+    fn warmup(flag: bool) -> (&'static str, Variant) {
+        ("is_warmup_period", Variant::Bool(flag))
+    }
+
+    fn round_end(tick: i32, winner: &str, is_warmup: bool) -> GameEvent {
+        ev(
+            "round_end",
+            tick,
+            vec![
+                ("winner", Variant::String(winner.to_string())),
+                warmup(is_warmup),
+            ],
+        )
+    }
+
+    fn hurt(
+        tick: i32,
+        attacker: (u64, i32),
+        victim: (u64, i32),
+        dmg: i32,
+        health: i32,
+    ) -> GameEvent {
+        hurt_w(tick, attacker, victim, dmg, health, false)
+    }
+
+    fn hurt_w(
+        tick: i32,
+        attacker: (u64, i32),
+        victim: (u64, i32),
+        dmg: i32,
+        health: i32,
+        is_warmup: bool,
+    ) -> GameEvent {
+        ev(
+            "player_hurt",
+            tick,
+            vec![
+                ("attacker_steamid", Variant::U64(attacker.0)),
+                ("attacker_team_num", Variant::I32(attacker.1)),
+                ("user_steamid", Variant::U64(victim.0)),
+                ("user_team_num", Variant::I32(victim.1)),
+                ("dmg_health", Variant::I32(dmg)),
+                ("health", Variant::I32(health)),
+                ("weapon", Variant::String("ak47".to_string())),
+                warmup(is_warmup),
+            ],
+        )
+    }
+
+    fn md(sid: u64, name: &str, team: i32) -> PlayerEndMetaData {
+        PlayerEndMetaData {
+            steamid: Some(sid),
+            name: Some(name.to_string()),
+            team_number: Some(team),
+        }
+    }
+
+    fn samples(entries: &[(i32, &[u64])]) -> OnTeamSamples {
+        entries
+            .iter()
+            .map(|(t, sids)| (*t, sids.iter().copied().collect()))
+            .collect()
+    }
+
+    /// Warmup (C hurts A, then leaves), then two live rounds. A (CT) and B (T)
+    /// play both; D (T) joins for round 2 only. C — like the 2026-11-28
+    /// de_anubis demo's warmup-only player — is still in the end-of-match
+    /// metadata on CT.
+    fn jiffz_fixture() -> (Vec<PlayerEndMetaData>, Vec<GameEvent>) {
+        let md = vec![
+            md(SID_A, "A", 3),
+            md(SID_B, "B", 2),
+            md(SID_C, "Jiffz", 3),
+            md(SID_D, "D", 2),
+        ];
+        let events = vec![
+            // Warmup.
+            ev("round_freeze_end", 20, vec![warmup(true)]),
+            hurt_w(40, (SID_C, 3), (SID_A, 2), 80, 20, true),
+            round_end(50, "CT", true),
+            // Round 1.
+            ev("round_start", 100, vec![warmup(false)]),
+            ev("round_freeze_end", 200, vec![warmup(false)]),
+            hurt(300, (SID_A, 3), (SID_B, 2), 50, 50),
+            round_end(400, "CT", false),
+            // Round 2.
+            ev("round_start", 500, vec![warmup(false)]),
+            ev("round_freeze_end", 600, vec![warmup(false)]),
+            hurt(700, (SID_D, 2), (SID_A, 3), 30, 70),
+            hurt(710, (SID_A, 3), (SID_B, 2), 50, 50),
+            round_end(800, "T", false),
+        ];
+        (md, events)
+    }
+
+    fn run_aggregate(
+        md: &[PlayerEndMetaData],
+        events: &[GameEvent],
+        on_team: &OnTeamSamples,
+    ) -> DemoStats {
+        let refs: Vec<&GameEvent> = events.iter().collect();
+        let live = live_rounds(&refs).unwrap();
+        aggregate(
+            "de_anubis".to_string(),
+            md,
+            &refs,
+            &live,
+            on_team,
+            "2026-11-28_22-22-54_3_de_anubis_team_A_vs_team_B.dem",
+            Utc::now(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn live_rounds_sample_at_freeze_end_skipping_warmup() {
+        let (_, events) = jiffz_fixture();
+        let refs: Vec<&GameEvent> = events.iter().collect();
+        let live = live_rounds(&refs).unwrap();
+        assert_eq!(live.len(), 2, "the warmup round_end is not a live round");
+        assert_eq!(live[0].sample_tick, Some(200), "warmup freeze_end ignored");
+        assert_eq!(live[0].start_tick, 100);
+        assert_eq!(live[0].winner, Side::Ct);
+        assert_eq!(live[1].sample_tick, Some(600));
+        assert_eq!(live[1].end_tick, 800);
+    }
+
+    #[test]
+    fn live_rounds_fall_back_to_round_start_then_none() {
+        let events = [
+            // Round 1: no freeze_end -> sample at round_start.
+            ev("round_start", 100, vec![]),
+            round_end(400, "CT", false),
+            // Round 2: neither event -> no sample.
+            round_end(800, "T", false),
+            // Round 3: two freeze_ends (e.g. a restart) -> the last one.
+            ev("round_freeze_end", 850, vec![]),
+            ev("round_freeze_end", 900, vec![]),
+            round_end(1200, "T", false),
+        ];
+        let refs: Vec<&GameEvent> = events.iter().collect();
+        let live = live_rounds(&refs).unwrap();
+        let ticks: Vec<Option<i32>> = live.iter().map(|r| r.sample_tick).collect();
+        assert_eq!(ticks, [Some(100), None, Some(900)]);
+        assert_eq!(
+            live[1].start_tick, 400,
+            "no round_start: previous round end"
+        );
+    }
+
+    #[test]
+    fn rounds_played_counts_on_team_samples_with_fallback() {
+        let rounds: Vec<LiveRound> = [Some(10), Some(20), None, Some(40), Some(50)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, sample_tick)| LiveRound {
+                end_tick: (i as i32 + 1) * 100,
+                winner: Side::Ct,
+                start_tick: 0,
+                sample_tick,
+            })
+            .collect();
+        // Tick 40: the parser produced rows but nobody was on a team;
+        // tick 50: never produced at all. Both fall back to "everyone".
+        let on_team = samples(&[(10, &[SID_A, SID_B]), (20, &[SID_A]), (40, &[])]);
+        let played = rounds_played_per_player(&rounds, &on_team, [SID_A, SID_B, SID_C]);
+        // A: 10, 20 + fallbacks (None, 40, 50).
+        assert_eq!(played[&SID_A], 5);
+        assert_eq!(played[&SID_B], 4);
+        assert_eq!(played[&SID_C], 3, "C only gets the fallback rounds");
+    }
+
+    #[test]
+    fn warmup_only_player_is_omitted_and_adr_uses_rounds_played() {
+        let (md, events) = jiffz_fixture();
+        let on_team = samples(&[(200, &[SID_A, SID_B]), (600, &[SID_A, SID_B, SID_D])]);
+        let stats = run_aggregate(&md, &events, &on_team);
+
+        assert_eq!(stats.schema_version, SCHEMA_VERSION);
+        assert_eq!(stats.rounds.len(), 2);
+        let c = SID_C.to_string();
+        assert!(
+            !stats.player_summaries.contains_key(&c),
+            "warmup-only player must be omitted"
+        );
+        for round in &stats.rounds {
+            assert!(!round.player_states.contains_key(&c));
+            assert!(!round.player_stats.contains_key(&c));
+            assert_eq!(round.player_states.len(), 3);
+        }
+
+        let a = &stats.player_summaries[&SID_A.to_string()];
+        assert_eq!(a.rounds_played, 2);
+        assert_eq!(a.damage_dealt, 100, "warmup damage not counted");
+        assert_eq!(a.adr, 50.0);
+
+        let b = &stats.player_summaries[&SID_B.to_string()];
+        assert_eq!(b.rounds_played, 2);
+        assert_eq!(b.adr, 0.0);
+
+        // Joined for round 2 only: ADR over the one round they played.
+        let d = &stats.player_summaries[&SID_D.to_string()];
+        assert_eq!(d.rounds_played, 1);
+        assert_eq!(d.damage_dealt, 30);
+        assert_eq!(d.adr, 30.0);
+    }
+
+    #[test]
+    fn without_samples_every_registered_player_gets_every_round() {
+        // Degraded mode (sampling failed): the pre-0.3 behaviour.
+        let (md, events) = jiffz_fixture();
+        let stats = run_aggregate(&md, &events, &OnTeamSamples::default());
+        assert_eq!(stats.player_summaries.len(), 4);
+        for s in stats.player_summaries.values() {
+            assert_eq!(s.rounds_played, 2);
+        }
+        assert_eq!(stats.player_summaries[&SID_D.to_string()].adr, 15.0);
+    }
 
     #[test]
     fn weapon_name_normalization() {

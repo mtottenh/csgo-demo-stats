@@ -66,12 +66,12 @@ fn main() {
     let mut players: Vec<_> = stats.player_summaries.values().collect();
     players.sort_by_key(|p| std::cmp::Reverse(p.kills));
     println!(
-        "{:<20} {:>4} {:>4} {:>4} {:>5} {:>6} {:>4} {:>6} team",
-        "name", "K", "D", "A", "HS", "DMG", "UD", "ADR"
+        "{:<20} {:>4} {:>4} {:>4} {:>5} {:>6} {:>4} {:>4} {:>6} team",
+        "name", "K", "D", "A", "HS", "DMG", "UD", "RND", "ADR"
     );
     for p in players {
         println!(
-            "{:<20} {:>4} {:>4} {:>4} {:>5} {:>6} {:>4} {:>6.1} {}",
+            "{:<20} {:>4} {:>4} {:>4} {:>5} {:>6} {:>4} {:>4} {:>6.1} {}",
             p.player_name,
             p.kills,
             p.deaths,
@@ -79,6 +79,7 @@ fn main() {
             p.headshot_kills,
             p.damage_dealt,
             p.utility_damage,
+            p.rounds_played,
             p.adr,
             p.team.as_ref().map(|t| t.team_name.as_str()).unwrap_or("-")
         );

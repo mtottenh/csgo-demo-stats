@@ -65,6 +65,22 @@ fn parses_real_demo_with_plausible_stats() {
         assert!(p.headshot_kills <= p.kills);
         assert!(p.team.is_some());
         assert!(p.adr >= 0.0);
+        // Per-player rounds played (tick-sampled): everyone in a clean 5v5
+        // played at least one round and at most the whole map, and ADR is
+        // computed over their own rounds.
+        assert!(
+            (1..=stats.rounds.len() as i32).contains(&p.rounds_played),
+            "{} rounds_played {}",
+            p.player_name,
+            p.rounds_played
+        );
+        let expected_adr = f64::from(p.damage_dealt) / f64::from(p.rounds_played);
+        assert!(
+            (p.adr - expected_adr).abs() < 0.006,
+            "{}: adr {} vs {expected_adr}",
+            p.player_name,
+            p.adr
+        );
 
         // weapon_kills: populated for anyone with kills, keys normalized,
         // and — since it counts exactly the same enemy-kill events as
@@ -137,6 +153,13 @@ fn parses_real_demo_with_plausible_stats() {
     // Persist the output for the schema-conformance test to pick up.
     let out = testdata("003802311790264582805_1309061287.dem.stats.json");
     std::fs::write(&out, serde_json::to_vec_pretty(&stats).unwrap()).expect("write stats json");
+    let mut played: Vec<(&str, i32)> = stats
+        .player_summaries
+        .values()
+        .map(|p| (p.player_name.as_str(), p.rounds_played))
+        .collect();
+    played.sort();
+    eprintln!("rounds_played: {played:?}");
     eprintln!(
         "map={} rounds={} score={:?} -> wrote {}",
         stats.map,
