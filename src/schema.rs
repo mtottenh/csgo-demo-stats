@@ -7,7 +7,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCHEMA_VERSION: i32 = 3;
+/// 4: `PlayerSummary.rounds_played` (per player, tick-sampled), `adr` is
+/// computed over it, and players with no rounds played are omitted.
+pub const SCHEMA_VERSION: i32 = 4;
+
+/// `DemoStats::rounds_played_source` values.
+pub const ROUNDS_SOURCE_SAMPLED: &str = "sampled";
+pub const ROUNDS_SOURCE_PARTIAL: &str = "partial_fallback";
+pub const ROUNDS_SOURCE_FALLBACK: &str = "fallback_map_total";
 
 /// Top-level stats document served as `{demo}.dem.stats.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +33,13 @@ pub struct DemoStats {
     pub teams: BTreeMap<String, TeamInfo>,
     /// Keyed by team name.
     pub final_score: BTreeMap<String, i32>,
+    /// How `PlayerSummary::rounds_played` was derived: `"sampled"` (every
+    /// round tick-sampled), `"partial_fallback"` (some rounds had no sample
+    /// and credited every player) or `"fallback_map_total"` (no round was
+    /// sampled: every player got every round, the pre-v4 behaviour).
+    pub rounds_played_source: String,
+    /// Number of rounds that fell back to crediting every player.
+    pub rounds_played_fallback_rounds: i32,
     /// Keyed by SteamID64 (as string).
     pub player_summaries: BTreeMap<String, PlayerSummary>,
     pub rounds: Vec<RoundData>,
@@ -101,6 +115,13 @@ pub struct PlayerSummary {
     pub flash_assists: i32,
     pub damage_dealt: i32,
     pub utility_damage: i32,
+    /// Live (non-warmup) rounds this player took part in: rounds where their
+    /// pawn was on T or CT at the round's freeze-end tick (its `round_start`
+    /// tick when the demo has no `round_freeze_end`). Players with 0 are
+    /// omitted from the output. Consumers treat a missing field as "every
+    /// round of the map" (schema_version <= 3 output).
+    pub rounds_played: i32,
+    /// `damage_dealt / rounds_played` (0 when no rounds played).
     pub adr: f64,
     pub hs_percentage: f64,
     pub wallbangs: i32,

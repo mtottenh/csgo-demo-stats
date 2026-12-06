@@ -28,6 +28,10 @@ mod consumer {
         pub teams: HashMap<String, TeamInfo>,
         pub final_score: HashMap<String, i32>,
         #[serde(default)]
+        pub rounds_played_source: Option<String>,
+        #[serde(default)]
+        pub rounds_played_fallback_rounds: Option<i32>,
+        #[serde(default)]
         pub player_summaries: HashMap<String, PlayerSummary>,
         pub rounds: Vec<RoundData>,
     }
@@ -89,6 +93,9 @@ mod consumer {
         pub damage_dealt: i32,
         #[serde(default)]
         pub utility_damage: i32,
+        /// Absent in schema_version <= 3 output (= every round of the map).
+        #[serde(default)]
+        pub rounds_played: Option<i32>,
         #[serde(default)]
         pub adr: f64,
         #[serde(default)]
@@ -176,6 +183,7 @@ fn sample_stats() -> DemoStats {
             kills: 2,
             deaths: 1,
             damage_dealt: 205,
+            rounds_played: 1,
             adr: 205.0,
             hs_percentage: 50.0,
             blind_kills: 1,
@@ -217,6 +225,8 @@ fn sample_stats() -> DemoStats {
         match_id: "match_20240914-201730_0011aabb".to_string(),
         teams,
         final_score,
+        rounds_played_source: "sampled".to_string(),
+        rounds_played_fallback_rounds: 0,
         player_summaries,
         rounds: vec![RoundData {
             round_number: 1,
@@ -247,7 +257,7 @@ fn synthetic_output_deserializes_through_consumer_structs() {
     let stats = sample_stats();
     let parsed = roundtrip(&stats);
 
-    assert_eq!(parsed.schema_version, 3);
+    assert_eq!(parsed.schema_version, 4);
     assert_eq!(parsed.map, "de_inferno");
     assert_eq!(parsed.match_date, "2024-09-14T20:17:30Z");
     assert_eq!(parsed.teams.len(), 2);
@@ -265,6 +275,9 @@ fn synthetic_output_deserializes_through_consumer_structs() {
     assert_eq!(ps.player_id, 76561198000000001);
     assert_eq!(ps.kills, 2);
     assert_eq!(ps.team.as_ref().unwrap().team_id, 1);
+    assert_eq!(ps.rounds_played, Some(1));
+    assert_eq!(parsed.rounds_played_source.as_deref(), Some("sampled"));
+    assert_eq!(parsed.rounds_played_fallback_rounds, Some(0));
     assert_eq!(ps.blind_kills, 1);
     assert_eq!(ps.blinded_kills, 1);
     // weapon_kills round-trips through the consumer's serde-default HashMap.
@@ -288,13 +301,14 @@ fn real_generated_output_deserializes_through_consumer_structs() {
     };
     let parsed: consumer::Cs2DemoStats =
         serde_json::from_str(&json).expect("consumer must deserialize real generated output");
-    assert_eq!(parsed.schema_version, 3);
+    assert_eq!(parsed.schema_version, SCHEMA_VERSION);
     assert!(!parsed.map.is_empty());
     assert_eq!(parsed.teams.len(), 2);
     assert_eq!(parsed.player_summaries.len(), 10);
     assert!(!parsed.rounds.is_empty());
     let total: i32 = parsed.final_score.values().sum();
     assert_eq!(total, parsed.rounds.len() as i32);
+    assert_eq!(parsed.rounds_played_source.as_deref(), Some("sampled"));
     // Consumer helper-style checks: every round references known team names.
     for round in &parsed.rounds {
         assert!(parsed.teams.contains_key(&round.winner_team));
@@ -321,5 +335,36 @@ fn real_generated_output_deserializes_through_consumer_structs() {
         }
         assert!(ps.blind_kills <= ps.kills);
         assert!(ps.blinded_kills <= ps.kills);
+        // Per-player rounds played: present, positive, at most the map.
+        let rp = ps.rounds_played.expect("rounds_played present");
+        assert!(
+            (1..=parsed.rounds.len() as i32).contains(&rp),
+            "{}: rounds_played {rp}",
+            ps.player_name
+        );
     }
+}
+
+/// A schema_version 3 document (no `rounds_played`) still deserializes; the
+/// consumer reads the missing field as `None` (= every round of the map).
+#[test]
+fn v3_output_without_rounds_played_still_deserializes() {
+    let mut value = serde_json::to_value(sample_stats()).unwrap();
+    value["schema_version"] = 3.into();
+    let obj = value.as_object_mut().unwrap();
+    obj.remove("rounds_played_source");
+    obj.remove("rounds_played_fallback_rounds");
+    for ps in value["player_summaries"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        ps.as_object_mut().unwrap().remove("rounds_played");
+    }
+    let parsed: consumer::Cs2DemoStats = serde_json::from_value(value).unwrap();
+    assert_eq!(parsed.schema_version, 3);
+    assert_eq!(
+        parsed.player_summaries["76561198000000001"].rounds_played,
+        None
+    );
 }
