@@ -538,30 +538,52 @@ fn live_rounds(events: &[&GameEvent]) -> Result<Vec<LiveRound>, String> {
     Ok(rounds)
 }
 
-/// Rounds each registered player took part in.
+/// Rounds each registered player took part in, plus how many rounds fell
+/// back to crediting everyone.
 ///
 /// A round counts for a player when they were on T or CT at the round's
-/// sample tick. A round with no usable sample (no sample tick, or the tick
+/// sample tick, OR when they appear on T/CT in a live hurt / death / blind
+/// event inside the round (`active`, as `(round index, steamid)`): someone who
+/// joined just after freeze end (within `mp_join_grace_time`) and played is
+/// never dropped. A round with no usable sample (no sample tick, or the tick
 /// missing / empty in `on_team`) credits every registered player — the
-/// pre-0.3 behaviour — so a sampling gap never drops a real player.
+/// pre-0.3 behaviour — so a sampling gap never drops a real player; such
+/// rounds are counted in the second return value.
 fn rounds_played_per_player(
     rounds: &[LiveRound],
     on_team: &OnTeamSamples,
+    active: &AHashSet<(usize, u64)>,
     registered: impl IntoIterator<Item = u64>,
-) -> AHashMap<u64, i32> {
+) -> (AHashMap<u64, i32>, usize) {
     let mut played: AHashMap<u64, i32> = registered.into_iter().map(|sid| (sid, 0)).collect();
-    for round in rounds {
+    let mut fallback_rounds = 0;
+    for (idx, round) in rounds.iter().enumerate() {
         let present = round
             .sample_tick
             .and_then(|t| on_team.get(&t))
             .filter(|set| !set.is_empty());
+        if present.is_none() {
+            fallback_rounds += 1;
+        }
         for (sid, n) in played.iter_mut() {
-            if present.is_none_or(|set| set.contains(sid)) {
+            if present.is_none_or(|set| set.contains(sid)) || active.contains(&(idx, *sid)) {
                 *n += 1;
             }
         }
     }
-    played
+    (played, fallback_rounds)
+}
+
+/// `DemoStats::rounds_played_source` for a demo of `n_rounds` rounds of which
+/// `fallback_rounds` credited every player.
+fn rounds_played_source(n_rounds: usize, fallback_rounds: usize) -> &'static str {
+    if fallback_rounds == 0 {
+        ROUNDS_SOURCE_SAMPLED
+    } else if fallback_rounds >= n_rounds {
+        ROUNDS_SOURCE_FALLBACK
+    } else {
+        ROUNDS_SOURCE_PARTIAL
+    }
 }
 
 fn aggregate(
@@ -1078,7 +1100,15 @@ fn aggregate(
     // output entirely — summaries and per-round maps — rather than emitted
     // with a marker: consumers then never credit them with a map or a lineup
     // slot, and older consumers that ignore `rounds_played` get it right too.
-    let rounds_played = rounds_played_per_player(live, on_team, players.keys().copied());
+    let active: AHashSet<(usize, u64)> = mentions.iter().map(|&(r, sid, _)| (r, sid)).collect();
+    let (rounds_played, fallback_rounds) =
+        rounds_played_per_player(live, on_team, &active, players.keys().copied());
+    if fallback_rounds > 0 {
+        tracing::warn!(
+            "{original_file_name}: {fallback_rounds}/{n_rounds} round(s) had no team sample; \
+             every player was credited with them"
+        );
+    }
     let in_output = |sid: &u64| rounds_played.get(sid).copied().unwrap_or(0) > 0;
     summaries.retain(|sid, _| in_output(sid));
 
@@ -1169,6 +1199,8 @@ fn aggregate(
         match_id,
         teams,
         final_score,
+        rounds_played_source: rounds_played_source(n_rounds, fallback_rounds).to_string(),
+        rounds_played_fallback_rounds: fallback_rounds as i32,
         player_summaries: summaries
             .into_iter()
             .map(|(sid, s)| (sid.to_string(), s))
@@ -1368,11 +1400,28 @@ mod tests {
         // Tick 40: the parser produced rows but nobody was on a team;
         // tick 50: never produced at all. Both fall back to "everyone".
         let on_team = samples(&[(10, &[SID_A, SID_B]), (20, &[SID_A]), (40, &[])]);
-        let played = rounds_played_per_player(&rounds, &on_team, [SID_A, SID_B, SID_C]);
+        let (played, fallback) = rounds_played_per_player(
+            &rounds,
+            &on_team,
+            &AHashSet::default(),
+            [SID_A, SID_B, SID_C],
+        );
         // A: 10, 20 + fallbacks (None, 40, 50).
         assert_eq!(played[&SID_A], 5);
         assert_eq!(played[&SID_B], 4);
         assert_eq!(played[&SID_C], 3, "C only gets the fallback rounds");
+        assert_eq!(fallback, 3);
+        assert_eq!(rounds_played_source(5, fallback), ROUNDS_SOURCE_PARTIAL);
+        assert_eq!(rounds_played_source(5, 0), ROUNDS_SOURCE_SAMPLED);
+        assert_eq!(rounds_played_source(5, 5), ROUNDS_SOURCE_FALLBACK);
+
+        // A live event in a sampled round credits a player the sample missed
+        // (joined just after freeze end), once per round.
+        let active: AHashSet<(usize, u64)> = [(1, SID_C), (1, SID_A)].into_iter().collect();
+        let (played, _) =
+            rounds_played_per_player(&rounds, &on_team, &active, [SID_A, SID_B, SID_C]);
+        assert_eq!(played[&SID_C], 4, "round 2 via its live event");
+        assert_eq!(played[&SID_A], 5, "already sampled: not double-counted");
     }
 
     #[test]
@@ -1382,6 +1431,8 @@ mod tests {
         let stats = run_aggregate(&md, &events, &on_team);
 
         assert_eq!(stats.schema_version, SCHEMA_VERSION);
+        assert_eq!(stats.rounds_played_source, ROUNDS_SOURCE_SAMPLED);
+        assert_eq!(stats.rounds_played_fallback_rounds, 0);
         assert_eq!(stats.rounds.len(), 2);
         let c = SID_C.to_string();
         assert!(
@@ -1411,10 +1462,26 @@ mod tests {
     }
 
     #[test]
+    fn player_with_live_events_is_never_dropped_by_a_missed_sample() {
+        // D joined round 2 just after freeze end: not in the tick-600 sample,
+        // but deals damage in round 2, so the round still counts for D.
+        let (md, events) = jiffz_fixture();
+        let on_team = samples(&[(200, &[SID_A, SID_B]), (600, &[SID_A, SID_B])]);
+        let stats = run_aggregate(&md, &events, &on_team);
+        let d = &stats.player_summaries[&SID_D.to_string()];
+        assert_eq!(d.rounds_played, 1);
+        assert_eq!(d.adr, 30.0);
+        // Warmup-only events still never count.
+        assert!(!stats.player_summaries.contains_key(&SID_C.to_string()));
+    }
+
+    #[test]
     fn without_samples_every_registered_player_gets_every_round() {
         // Degraded mode (sampling failed): the pre-0.3 behaviour.
         let (md, events) = jiffz_fixture();
         let stats = run_aggregate(&md, &events, &OnTeamSamples::default());
+        assert_eq!(stats.rounds_played_source, ROUNDS_SOURCE_FALLBACK);
+        assert_eq!(stats.rounds_played_fallback_rounds, 2);
         assert_eq!(stats.player_summaries.len(), 4);
         for s in stats.player_summaries.values() {
             assert_eq!(s.rounds_played, 2);

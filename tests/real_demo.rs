@@ -43,6 +43,10 @@ fn parses_real_demo_with_plausible_stats() {
         stats.map
     );
 
+    // Every round was tick-sampled.
+    assert_eq!(stats.rounds_played_source, "sampled");
+    assert_eq!(stats.rounds_played_fallback_rounds, 0);
+
     // Exactly two teams, 10 players.
     assert_eq!(stats.teams.len(), 2);
     assert_eq!(stats.player_summaries.len(), 10, "expected a 5v5 match");

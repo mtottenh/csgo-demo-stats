@@ -28,6 +28,10 @@ mod consumer {
         pub teams: HashMap<String, TeamInfo>,
         pub final_score: HashMap<String, i32>,
         #[serde(default)]
+        pub rounds_played_source: Option<String>,
+        #[serde(default)]
+        pub rounds_played_fallback_rounds: Option<i32>,
+        #[serde(default)]
         pub player_summaries: HashMap<String, PlayerSummary>,
         pub rounds: Vec<RoundData>,
     }
@@ -221,6 +225,8 @@ fn sample_stats() -> DemoStats {
         match_id: "match_20240914-201730_0011aabb".to_string(),
         teams,
         final_score,
+        rounds_played_source: "sampled".to_string(),
+        rounds_played_fallback_rounds: 0,
         player_summaries,
         rounds: vec![RoundData {
             round_number: 1,
@@ -270,6 +276,8 @@ fn synthetic_output_deserializes_through_consumer_structs() {
     assert_eq!(ps.kills, 2);
     assert_eq!(ps.team.as_ref().unwrap().team_id, 1);
     assert_eq!(ps.rounds_played, Some(1));
+    assert_eq!(parsed.rounds_played_source.as_deref(), Some("sampled"));
+    assert_eq!(parsed.rounds_played_fallback_rounds, Some(0));
     assert_eq!(ps.blind_kills, 1);
     assert_eq!(ps.blinded_kills, 1);
     // weapon_kills round-trips through the consumer's serde-default HashMap.
@@ -300,6 +308,7 @@ fn real_generated_output_deserializes_through_consumer_structs() {
     assert!(!parsed.rounds.is_empty());
     let total: i32 = parsed.final_score.values().sum();
     assert_eq!(total, parsed.rounds.len() as i32);
+    assert_eq!(parsed.rounds_played_source.as_deref(), Some("sampled"));
     // Consumer helper-style checks: every round references known team names.
     for round in &parsed.rounds {
         assert!(parsed.teams.contains_key(&round.winner_team));
@@ -342,6 +351,9 @@ fn real_generated_output_deserializes_through_consumer_structs() {
 fn v3_output_without_rounds_played_still_deserializes() {
     let mut value = serde_json::to_value(sample_stats()).unwrap();
     value["schema_version"] = 3.into();
+    let obj = value.as_object_mut().unwrap();
+    obj.remove("rounds_played_source");
+    obj.remove("rounds_played_fallback_rounds");
     for ps in value["player_summaries"]
         .as_object_mut()
         .unwrap()

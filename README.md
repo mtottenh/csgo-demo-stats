@@ -52,7 +52,13 @@ Behavior notes:
   `rounds_played` still never credit them with a map or a lineup slot. If the
   tick sample is missing for a round, or the sampling pass fails, every
   player is credited with that round, which was the behaviour before 0.3.0.
-  The failure is logged at warn.
+  The failure is logged at warn, and recorded in the output's top-level
+  `rounds_played_source`: `sampled`, `partial_fallback` or
+  `fallback_map_total`. The count of affected rounds is in
+  `rounds_played_fallback_rounds`. A player who appears on T or CT in a live
+  hurt, death or blind event is always credited with that round, even if
+  the freeze-end sample missed them, for example someone who joined within
+  `mp_join_grace_time`.
 - Upgrading does not re-parse demos that already have a stats file. To
   re-parse, move the old `stats/*.dem.stats.json` out of the stats directory.
   The portal-side procedure is in the API repo at
