@@ -312,7 +312,7 @@ pub fn parse_demo_stats(
         }
     };
 
-    aggregate(
+    let mut stats = aggregate(
         map_name,
         &output.player_md,
         &events,
@@ -320,7 +320,9 @@ pub fn parse_demo_stats(
         &on_team,
         original_file_name,
         fallback_date,
-    )
+    )?;
+    stats.quality = Some(crate::quality::assess(&stats));
+    Ok(stats)
 }
 
 /// First pass: the game-event stream (with `team_num` attached to each
@@ -1303,6 +1305,7 @@ fn aggregate(
             .map(|(sid, s)| (sid.to_string(), s))
             .collect(),
         rounds,
+        quality: None,
     })
 }
 

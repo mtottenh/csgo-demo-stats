@@ -18,7 +18,7 @@ workspace) so the heavy demo-parser dependency doesn't slow the portal's CI.
 | Endpoint | Description |
 |---|---|
 | `GET /stats/{demo}.dem.stats.json` | Stats JSON for a parsed demo (404 until parsed). File names are served literally; for `X.dem.bz2` the stats file is `X.dem.stats.json`. |
-| `GET /health` | `{"status":"ok","parsed":n,"pending":n,"failed":n}` |
+| `GET /health` | `{"status":"ok","parsed":n,"pending":n,"failed":n,"quality":{"ok":n,"suspect":n,"unchecked":n,"rejected":n}}` |
 
 ## Configuration (environment)
 
@@ -63,6 +63,26 @@ Behavior notes:
   re-parse, move the old `stats/*.dem.stats.json` out of the stats directory.
   The portal-side procedure is in the API repo at
   `docs/runbooks/reparse-demos-rounds-played.md`.
+- **Quality checks** (since 0.4.0, `src/quality.rs`): every parse is checked
+  before it is written, and the result is added to the stats JSON as
+  `quality: {version, status, checks: [{name, passed, status, detail}]}`.
+  This is additive; `schema_version` stays 4. `status` is the worst check:
+  `ok`, `suspect` (implausible but possible) or `failed` (cannot describe a
+  real match). Checks: `teams_on_both_sides` (failed if a team has no player
+  in any round; suspect if a team has fewer than 3 or more than 8 players),
+  `kills_match_deaths` (failed if kills > deaths, or 0 kills with 10+ deaths;
+  suspect if kills < 0.85 x deaths), `damage_when_kills` (failed if 0 damage
+  with kills or 10+ deaths; suspect if damage per kill is outside 60-250
+  with 10+ kills), `score_consistent` (round winners, `round_score` and
+  `final_score` agree; failed otherwise), `rounds_played_in_range` (each
+  player in 1..=rounds; failed otherwise), `zero_impact_players` (players
+  with deaths but no kills and no damage: failed if that is every player,
+  suspect if 3 or more). A `failed` parse is **not published**: it is
+  written to `stats/rejected/` (not served), logged at error as `REJECTED`,
+  and its parse budget is spent (delete its entry from `parse-attempts.json`
+  to re-parse after a fix). Metrics: `portal_demo_stats_parse_quality_total{status}`
+  per parse and `portal_demo_stats_stats_files{quality}` gauges. To audit
+  existing stats files: `parse-one --check-stats stats/*.stats.json`.
 - Stats files are written atomically (tmp + rename); nothing is written on
   parse failure. A failing demo is retried at most 3 times per process
   lifetime and then reported in `/health` as `failed`.

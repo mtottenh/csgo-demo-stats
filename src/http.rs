@@ -79,15 +79,19 @@ async fn serve_stats(
 }
 
 async fn health(State(state): State<AppState>) -> Response {
-    let (parsed, pending, failed) = {
+    let (parsed, pending, failed, quality) = {
         let st = state.status.0.lock().unwrap();
-        (st.parsed, st.pending, st.failed())
+        (st.parsed, st.pending, st.failed(), st.quality_counts())
     };
     Json(json!({
         "status": "ok",
         "parsed": parsed,
         "pending": pending,
+        // Includes demos whose parse was rejected by the quality checks.
         "failed": failed,
+        // Published stats files by quality status (`unchecked` = written
+        // before quality checks existed) and `rejected` parses.
+        "quality": quality,
     }))
     .into_response()
 }

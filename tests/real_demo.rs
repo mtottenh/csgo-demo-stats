@@ -216,4 +216,22 @@ fn halftime_flash_does_not_merge_teams() {
     assert!(total(|p| p.damage_dealt) > 15_000);
     let score: Vec<i32> = stats.final_score.values().copied().collect();
     assert_eq!(score, vec![9, 13], "team_1 9 - 13 team_2");
+
+    // The quality checks pass on the fixed parse...
+    let quality = stats.quality.as_ref().expect("quality report");
+    assert_eq!(quality.status, "ok", "{quality:#?}");
+
+    // ...and fail on what 0.3.0 produced for this demo (the production stats
+    // file, saved next to the demo as `<demo>.v0.3.0.stats.json`), so that
+    // output would never have been published.
+    let old = testdata(&format!("{ANCIENT_HALFTIME_FLASH}.v0.3.0.stats.json"));
+    match std::fs::read(&old) {
+        Ok(json) => {
+            let old: portal_demo_stats::schema::DemoStats =
+                serde_json::from_slice(&json).expect("0.3.0 stats deserialize");
+            let report = portal_demo_stats::quality::assess(&old);
+            assert_eq!(report.status, "failed", "{report:#?}");
+        }
+        Err(_) => eprintln!("skipping 0.3.0 comparison: {} missing", old.display()),
+    }
 }

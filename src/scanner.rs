@@ -2,6 +2,7 @@
 
 use crate::config::Config;
 use crate::parse::parse_demo_stats;
+use crate::quality::{STATUS_FAILED, STATUS_OK, STATUS_SUSPECT};
 use crate::s3;
 use bzip2::read::MultiBzDecoder;
 use chrono::{DateTime, Utc};
@@ -15,6 +16,14 @@ const MAX_ATTEMPTS: u32 = 3;
 
 /// File the attempt counters are persisted to, under the data dir.
 const ATTEMPTS_FILE: &str = "parse-attempts.json";
+
+/// Subdirectory of the stats dir that holds parses whose quality checks
+/// `failed`. Not served over HTTP (the handler only serves plain file names
+/// in the stats dir), so the portal never ingests them; kept for inspection.
+pub const REJECTED_DIR: &str = "rejected";
+
+/// Quality label for stats files written before quality checks existed.
+pub const QUALITY_UNCHECKED: &str = "unchecked";
 
 #[derive(Debug, Default)]
 pub struct ScannerStatus {
@@ -30,6 +39,12 @@ pub struct ScannerStatus {
     /// the parser is also a good way to get the service restarted, the retry
     /// ceiling was effectively no ceiling at all.
     pub attempts: HashMap<String, u32>,
+    /// Quality status of each published stats file (`ok`, `suspect`, or
+    /// [`QUALITY_UNCHECKED`]), keyed by stats file name. Each file is read
+    /// once, when first seen.
+    pub quality: HashMap<String, String>,
+    /// Parses rejected by the quality checks (files in [`REJECTED_DIR`]).
+    pub rejected: usize,
 }
 
 impl ScannerStatus {
@@ -39,6 +54,38 @@ impl ScannerStatus {
             .filter(|&&a| a >= MAX_ATTEMPTS)
             .count()
     }
+
+    /// Published stats files by quality status, plus `rejected`.
+    pub fn quality_counts(&self) -> std::collections::BTreeMap<&'static str, usize> {
+        let mut counts: std::collections::BTreeMap<&'static str, usize> = [
+            (STATUS_OK, 0),
+            (STATUS_SUSPECT, 0),
+            (QUALITY_UNCHECKED, 0),
+            ("rejected", self.rejected),
+        ]
+        .into_iter()
+        .collect();
+        for q in self.quality.values() {
+            let key = match q.as_str() {
+                STATUS_OK => STATUS_OK,
+                STATUS_SUSPECT => STATUS_SUSPECT,
+                _ => QUALITY_UNCHECKED,
+            };
+            *counts.entry(key).or_default() += 1;
+        }
+        counts
+    }
+}
+
+/// Result of parsing one demo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseOutcome {
+    /// Stats file written; `quality` is `ok` or `suspect`.
+    Published { quality: String },
+    /// Quality checks failed: the output went to [`REJECTED_DIR`] and no
+    /// stats file was published. Parsing is deterministic, so retrying the
+    /// same build is pointless.
+    Rejected { reason: String },
 }
 
 /// Path the attempt counters live at.
@@ -239,7 +286,19 @@ pub async fn scan_once(
         metrics::histogram!("portal_demo_stats_parse_duration_seconds")
             .record(start.elapsed().as_secs_f64());
         metrics::histogram!("portal_demo_stats_parse_bytes").record(size as f64);
-        let outcome = if result.is_ok() { "ok" } else { "error" };
+        let outcome = match &result {
+            Ok(ParseOutcome::Published { .. }) => "ok",
+            Ok(ParseOutcome::Rejected { .. }) => "rejected",
+            Err(_) => "error",
+        };
+        if let Ok(o) = &result {
+            let quality = match o {
+                ParseOutcome::Published { quality } => quality.clone(),
+                ParseOutcome::Rejected { .. } => STATUS_FAILED.to_string(),
+            };
+            metrics::counter!("portal_demo_stats_parse_quality_total", "status" => quality)
+                .increment(1);
+        }
         metrics::counter!(
             "portal_demo_stats_parse_jobs_total",
             "outcome" => outcome,
@@ -248,8 +307,33 @@ pub async fn scan_once(
         .increment(1);
 
         match result {
-            Ok(()) => {
-                info!("wrote {}", stats_path.display());
+            Ok(ParseOutcome::Rejected { reason }) => {
+                // Deterministic: spend the whole budget so the same build
+                // does not re-parse it every scan. To retry after a fix,
+                // delete its entry from ATTEMPTS_FILE.
+                error!(
+                    "REJECTED {name}: quality checks failed, not publishing stats \
+                     (output kept in {REJECTED_DIR}/; delete its entry from \
+                     {ATTEMPTS_FILE} to re-parse after a fix): {reason}"
+                );
+                let snapshot = {
+                    let mut st = status.0.lock().unwrap();
+                    st.attempts.insert(name.clone(), MAX_ATTEMPTS);
+                    st.attempts.clone()
+                };
+                if let Some(file) = attempts_file {
+                    save_attempts(file, &snapshot).await;
+                }
+            }
+            Ok(ParseOutcome::Published { quality }) => {
+                if quality == STATUS_OK {
+                    info!("wrote {}", stats_path.display());
+                } else {
+                    warn!(
+                        "wrote {} with quality {quality}: see its `quality` checks",
+                        stats_path.display()
+                    );
+                }
                 let snapshot = {
                     let mut st = status.0.lock().unwrap();
                     st.attempts.remove(&name);
@@ -297,10 +381,74 @@ async fn update_counts(demos_dir: &Path, stats_dir: &Path, status: &SharedStatus
             }
         }
     }
+    let rejected = count_files(&stats_dir.join(REJECTED_DIR), |n| {
+        n.ends_with(".stats.json")
+    })
+    .await;
+    let known: Vec<String> = status.0.lock().unwrap().quality.keys().cloned().collect();
+    let quality = refresh_quality(stats_dir, known).await;
     let mut st = status.0.lock().unwrap();
     st.parsed = parsed;
     // Don't count permanently-failed demos as pending.
     st.pending = pending.saturating_sub(st.failed());
+    st.rejected = rejected;
+    st.quality.retain(|k, _| quality.present.contains(k));
+    st.quality.extend(quality.new);
+    for (status_name, n) in st.quality_counts() {
+        metrics::gauge!("portal_demo_stats_stats_files", "quality" => status_name).set(n as f64);
+    }
+}
+
+struct QualityRefresh {
+    /// Every stats file currently published.
+    present: std::collections::HashSet<String>,
+    /// Quality of files not seen before.
+    new: HashMap<String, String>,
+}
+
+/// List published stats files and read the quality status of those not in
+/// `known` (each file is read once per process).
+async fn refresh_quality(stats_dir: &Path, known: Vec<String>) -> QualityRefresh {
+    let known: std::collections::HashSet<String> = known.into_iter().collect();
+    let mut out = QualityRefresh {
+        present: Default::default(),
+        new: HashMap::new(),
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(stats_dir).await else {
+        return out;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".stats.json") {
+            continue;
+        }
+        if !known.contains(&name) {
+            let q = read_quality_status(&entry.path()).await;
+            out.new.insert(name.clone(), q);
+        }
+        out.present.insert(name);
+    }
+    out
+}
+
+/// `quality.status` of a stats file, or [`QUALITY_UNCHECKED`].
+async fn read_quality_status(path: &Path) -> String {
+    #[derive(serde::Deserialize)]
+    struct Status {
+        status: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct OnlyQuality {
+        #[serde(default)]
+        quality: Option<Status>,
+    }
+    tokio::fs::read(path)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<OnlyQuality>(&b).ok())
+        .and_then(|q| q.quality)
+        .map(|q| q.status)
+        .unwrap_or_else(|| QUALITY_UNCHECKED.to_string())
 }
 
 async fn count_files(dir: &Path, pred: impl Fn(&str) -> bool) -> usize {
@@ -317,11 +465,17 @@ async fn count_files(dir: &Path, pred: impl Fn(&str) -> bool) -> usize {
 
 /// Parse one demo (decompressing if needed) and atomically write its stats
 /// JSON. CPU-heavy work runs on the blocking pool.
+///
+/// A parse whose quality checks `failed` (output that cannot describe a real
+/// match, e.g. both teams merged into one) is written to
+/// `{stats dir}/rejected/` instead of being published: the portal treats any
+/// served stats file as authoritative and would ingest it. `suspect` parses
+/// are published with their `quality` report.
 pub async fn process_demo(
     demo_path: &Path,
     original_name: &str,
     stats_path: &Path,
-) -> Result<(), String> {
+) -> Result<ParseOutcome, String> {
     let mtime: DateTime<Utc> = tokio::fs::metadata(demo_path)
         .await
         .and_then(|m| m.modified())
@@ -350,14 +504,50 @@ pub async fn process_demo(
     .map_err(|e| format!("parse task panicked: {e}"))??;
 
     let json = serde_json::to_vec_pretty(&stats).map_err(|e| format!("serialize: {e}"))?;
-    let tmp = stats_path.with_extension("json.tmp");
-    tokio::fs::write(&tmp, &json)
+    let quality = stats
+        .quality
+        .as_ref()
+        .map(|q| q.status.clone())
+        .unwrap_or_else(|| QUALITY_UNCHECKED.to_string());
+    let rejected_path = rejected_path_for(stats_path);
+    if quality == STATUS_FAILED {
+        let reason = stats
+            .quality
+            .iter()
+            .flat_map(|q| &q.checks)
+            .filter(|c| c.status == STATUS_FAILED)
+            .map(|c| format!("{}: {}", c.name, c.detail))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if let Some(dir) = rejected_path.parent() {
+            tokio::fs::create_dir_all(dir)
+                .await
+                .map_err(|e| format!("create {}: {e}", dir.display()))?;
+        }
+        write_atomic(&rejected_path, &json).await?;
+        return Ok(ParseOutcome::Rejected { reason });
+    }
+    write_atomic(stats_path, &json).await?;
+    // A previous build's rejected output for this demo is now stale.
+    tokio::fs::remove_file(&rejected_path).await.ok();
+    Ok(ParseOutcome::Published { quality })
+}
+
+/// `{stats dir}/rejected/{stats file name}` for a stats path.
+fn rejected_path_for(stats_path: &Path) -> PathBuf {
+    let dir = stats_path.parent().unwrap_or_else(|| Path::new("."));
+    dir.join(REJECTED_DIR)
+        .join(stats_path.file_name().unwrap_or_default())
+}
+
+async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
+    tokio::fs::write(&tmp, bytes)
         .await
         .map_err(|e| format!("write tmp: {e}"))?;
-    tokio::fs::rename(&tmp, stats_path)
+    tokio::fs::rename(&tmp, path)
         .await
-        .map_err(|e| format!("rename: {e}"))?;
-    Ok(())
+        .map_err(|e| format!("rename: {e}"))
 }
 
 #[cfg(test)]
@@ -394,6 +584,58 @@ mod tests {
         );
 
         tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+
+    #[tokio::test]
+    async fn quality_counts_read_each_published_stats_file() {
+        let dir = std::env::temp_dir().join(format!("demo-stats-quality-{}", std::process::id()));
+        let stats = dir.join("stats");
+        tokio::fs::create_dir_all(stats.join(REJECTED_DIR))
+            .await
+            .unwrap();
+        let q = |s: &str| {
+            format!(r#"{{"map":"x","quality":{{"version":1,"status":"{s}","checks":[]}}}}"#)
+        };
+        tokio::fs::write(stats.join("a.dem.stats.json"), q("ok"))
+            .await
+            .unwrap();
+        tokio::fs::write(stats.join("b.dem.stats.json"), q("suspect"))
+            .await
+            .unwrap();
+        tokio::fs::write(stats.join("c.dem.stats.json"), r#"{"map":"x"}"#)
+            .await
+            .unwrap();
+        tokio::fs::write(
+            stats.join(REJECTED_DIR).join("d.dem.stats.json"),
+            q("failed"),
+        )
+        .await
+        .unwrap();
+        let status = SharedStatus(Mutex::new(ScannerStatus::default()));
+        update_counts(&dir.join("demos"), &stats, &status, 0).await;
+        let counts = status.0.lock().unwrap().quality_counts();
+        assert_eq!(counts["ok"], 1);
+        assert_eq!(counts["suspect"], 1);
+        assert_eq!(counts[QUALITY_UNCHECKED], 1);
+        assert_eq!(counts["rejected"], 1);
+        assert_eq!(status.0.lock().unwrap().parsed, 3);
+
+        // A removed file drops out of the counts.
+        tokio::fs::remove_file(stats.join("b.dem.stats.json"))
+            .await
+            .unwrap();
+        update_counts(&dir.join("demos"), &stats, &status, 0).await;
+        assert_eq!(status.0.lock().unwrap().quality_counts()["suspect"], 0);
+
+        tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+
+    #[test]
+    fn rejected_output_lives_beside_but_not_in_the_stats_dir() {
+        assert_eq!(
+            rejected_path_for(Path::new("/data/stats/x.dem.stats.json")),
+            Path::new("/data/stats/rejected/x.dem.stats.json")
+        );
     }
 
     /// Losing or corrupting the file degrades to "start counting again", never
