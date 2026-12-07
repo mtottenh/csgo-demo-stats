@@ -142,7 +142,7 @@ fn check_stats(files: &[String]) -> ! {
                 continue;
             }
         };
-        let q = portal_demo_stats::quality::assess(&stats);
+        let q = portal_demo_stats::quality::assess(&stats, None);
         any_failed |= q.status == portal_demo_stats::quality::STATUS_FAILED;
         println!("{:<8} {f}", q.status);
         for c in q.checks.iter().filter(|c| !c.passed) {

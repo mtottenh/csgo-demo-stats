@@ -312,7 +312,7 @@ pub fn parse_demo_stats(
         }
     };
 
-    let mut stats = aggregate(
+    let (mut stats, engine) = aggregate(
         map_name,
         &output.player_md,
         &events,
@@ -321,7 +321,7 @@ pub fn parse_demo_stats(
         original_file_name,
         fallback_date,
     )?;
-    stats.quality = Some(crate::quality::assess(&stats));
+    stats.quality = Some(crate::quality::assess(&stats, engine.as_ref()));
     Ok(stats)
 }
 
@@ -338,6 +338,9 @@ fn parse_events(demo_bytes: &[u8], huf: &[(u8, u8)]) -> Result<DemoOutput, Strin
         "is_warmup_period".to_string(),
         "round_start_time".to_string(),
         "game_time".to_string(),
+        // Team entity props: every event gets `t_<name>` / `ct_<name>`.
+        "team_rounds_total".to_string(),
+        "team_surrendered".to_string(),
     ];
     let real_player_props = rm_user_friendly_names(&friendly_player_props)
         .map_err(|e| format!("bad player prop name: {e:?}"))?;
@@ -478,6 +481,16 @@ fn sample_on_team(
         }
     }
     Ok(samples)
+}
+
+/// The engine's view of the result at the end of the last live round, for
+/// the quality checks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineFinal {
+    /// Team score (CCSTeam.m_iScore) keyed by our team name.
+    pub score: BTreeMap<String, i32>,
+    /// Either team's m_bSurrendered.
+    pub surrendered: bool,
 }
 
 /// One live (non-warmup) round, in order.
@@ -718,7 +731,7 @@ fn aggregate(
     on_team: &OnTeamSamples,
     original_file_name: &str,
     fallback_date: DateTime<Utc>,
-) -> Result<DemoStats, String> {
+) -> Result<(DemoStats, Option<EngineFinal>), String> {
     // ---- Player registry (from end-of-match metadata) --------------------
     // group 0 = CT at match end (engine team 3), group 1 = T at match end.
     let mut end_team: AHashMap<u64, i32> = AHashMap::default();
@@ -950,9 +963,11 @@ fn aggregate(
     // of the legacy service this replaces); with a `team_X_vs_team_Y`
     // filename, team_id 1 additionally takes the first name.
     let group_of_team1: usize = if group0_side[0] == Side::Ct { 0 } else { 1 };
+    // Identical names (`team_X_vs_team_X`) would collapse both teams into
+    // one key of `teams` / `final_score`: use the generic names instead.
     let (team1_name, team2_name) = match team_names_from_filename(original_file_name) {
-        Some((a, b)) => (a, b),
-        None => ("team_1".to_string(), "team_2".to_string()),
+        Some((a, b)) if a != b => (a, b),
+        _ => ("team_1".to_string(), "team_2".to_string()),
     };
     // team_by_group[group] -> (team_id, name)
     let team_of_group = |group: usize| -> (i32, &str) {
@@ -1297,27 +1312,55 @@ fn aggregate(
         .map(|&g| (team_of_group(g).1.to_string(), score[g]))
         .collect();
 
+    // ---- Engine's own final score -----------------------------------------
+    // The team entities' m_iScore (`t_/ct_team_rounds_total`) on the last
+    // live round_end, which already includes that round. The team on T at
+    // the end is the group on T in the last round.
+    let engine = events
+        .iter()
+        .rfind(|e| e.name == "round_end" && !is_warmup(e) && e.tick == live[n_rounds - 1].end_tick)
+        .and_then(|e| {
+            let t = field_i32(e, "t_team_rounds_total")?;
+            let ct = field_i32(e, "ct_team_rounds_total")?;
+            let surrendered = field_bool(e, "t_team_surrendered").unwrap_or(false)
+                || field_bool(e, "ct_team_surrendered").unwrap_or(false);
+            let score = [0usize, 1]
+                .iter()
+                .map(|&g| {
+                    let side = side_of_group(g, n_rounds - 1);
+                    (
+                        team_of_group(g).1.to_string(),
+                        if side == Side::T { t } else { ct },
+                    )
+                })
+                .collect();
+            Some(EngineFinal { score, surrendered })
+        });
+
     // ---- Top level --------------------------------------------------------
     let match_date = date_from_filename(original_file_name).unwrap_or(fallback_date);
     let match_id = match_id_for(original_file_name, &match_date);
 
-    Ok(DemoStats {
-        schema_version: SCHEMA_VERSION,
-        map: map_name,
-        match_date: match_date.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        demo_file: original_file_name.to_string(),
-        match_id,
-        teams,
-        final_score,
-        rounds_played_source: rounds_played_source(n_rounds, fallback_rounds).to_string(),
-        rounds_played_fallback_rounds: fallback_rounds as i32,
-        player_summaries: summaries
-            .into_iter()
-            .map(|(sid, s)| (sid.to_string(), s))
-            .collect(),
-        rounds,
-        quality: None,
-    })
+    Ok((
+        DemoStats {
+            schema_version: SCHEMA_VERSION,
+            map: map_name,
+            match_date: match_date.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            demo_file: original_file_name.to_string(),
+            match_id,
+            teams,
+            final_score,
+            rounds_played_source: rounds_played_source(n_rounds, fallback_rounds).to_string(),
+            rounds_played_fallback_rounds: fallback_rounds as i32,
+            player_summaries: summaries
+                .into_iter()
+                .map(|(sid, s)| (sid.to_string(), s))
+                .collect(),
+            rounds,
+            quality: None,
+        },
+        engine,
+    ))
 }
 
 #[cfg(test)]
@@ -1458,6 +1501,7 @@ mod tests {
             Utc::now(),
         )
         .unwrap()
+        .0
     }
 
     fn blind(tick: i32, attacker: (u64, i32), victim: (u64, i32)) -> GameEvent {
@@ -1582,6 +1626,59 @@ mod tests {
         assert_eq!(team(SID_A).team_side, "CT");
         assert_eq!(stats.final_score[&team(SID_A).team_name], 2);
         assert_eq!(stats.rounds[1].winner_team, team(SID_A).team_name);
+    }
+
+    #[test]
+    fn engine_final_score_is_mapped_to_teams_by_final_side() {
+        let (md, mut events) = halftime_gap_fixture();
+        // Last round_end: {A, C} are T at the end and have 2, {B, D} CT 0.
+        let last = events.iter_mut().rfind(|e| e.name == "round_end").unwrap();
+        for (n, v) in [
+            ("t_team_rounds_total", Variant::I32(2)),
+            ("ct_team_rounds_total", Variant::I32(0)),
+            ("t_team_surrendered", Variant::Bool(false)),
+            ("ct_team_surrendered", Variant::Bool(false)),
+        ] {
+            last.fields.push(EventField {
+                name: n.to_string(),
+                data: Some(v),
+            });
+        }
+        let refs: Vec<&GameEvent> = events.iter().collect();
+        let live = live_rounds(&refs).unwrap();
+        let (stats, engine) = aggregate(
+            "de_x".to_string(),
+            &md,
+            &refs,
+            &live,
+            &OnTeamSamples::default(),
+            "2026-12-06_21-39-53_5_de_x_team_A_vs_team_B.dem",
+            Utc::now(),
+        )
+        .unwrap();
+        let engine = engine.expect("engine score");
+        assert_eq!(engine.score, stats.final_score);
+        assert_eq!(engine.score["team_A"], 2);
+        assert!(!engine.surrendered);
+    }
+
+    #[test]
+    fn identically_named_teams_fall_back_to_generic_names() {
+        let (md, events) = halftime_gap_fixture();
+        let refs: Vec<&GameEvent> = events.iter().collect();
+        let live = live_rounds(&refs).unwrap();
+        let (stats, _) = aggregate(
+            "de_x".to_string(),
+            &md,
+            &refs,
+            &live,
+            &OnTeamSamples::default(),
+            "2026-12-06_21-39-53_5_de_x_team_X_vs_team_X.dem",
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(stats.teams.keys().collect::<Vec<_>>(), ["team_1", "team_2"]);
+        assert_eq!(stats.final_score.len(), 2);
     }
 
     #[test]

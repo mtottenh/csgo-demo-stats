@@ -12,12 +12,13 @@
 //! status is the worst check. The scanner does not publish a `failed` parse:
 //! see `scanner::process_demo`.
 
+use crate::parse::EngineFinal;
 use crate::schema::{DemoStats, QualityCheck, QualityReport};
 use std::collections::BTreeMap;
 
 /// Bump when checks or thresholds change, so a consumer can tell which rules
 /// a stats file was judged by.
-pub const QUALITY_VERSION: i32 = 1;
+pub const QUALITY_VERSION: i32 = 2;
 
 pub const STATUS_OK: &str = "ok";
 pub const STATUS_SUSPECT: &str = "suspect";
@@ -68,14 +69,15 @@ fn check(name: &str, level: Level, detail: String) -> (Level, QualityCheck) {
     )
 }
 
-/// Run every check on a finished parse.
-pub fn assess(stats: &DemoStats) -> QualityReport {
+/// Run every check on a finished parse. `engine` is the engine's own final
+/// score read from the demo (`None` when re-checking a stats file).
+pub fn assess(stats: &DemoStats, engine: Option<&EngineFinal>) -> QualityReport {
     let results = [
-        teams_on_both_sides(stats),
+        two_teams(stats),
         kills_match_deaths(stats),
         damage_when_kills(stats),
-        score_consistent(stats),
-        rounds_played_in_range(stats),
+        score_matches_engine(stats, engine),
+        plausible_final_score(stats, engine),
         zero_impact_players(stats),
     ];
     let worst = results.iter().map(|(l, _)| *l).max().unwrap_or(Level::Ok);
@@ -86,60 +88,47 @@ pub fn assess(stats: &DemoStats) -> QualityReport {
     }
 }
 
-/// Every round has players on both teams (failed if a team is empty in any
-/// round); each team has a plausible roster size (suspect otherwise).
-fn teams_on_both_sides(stats: &DemoStats) -> (Level, QualityCheck) {
-    const NAME: &str = "teams_on_both_sides";
-    let team_names: Vec<&String> = stats.teams.keys().collect();
-    let mut one_sided: Vec<i32> = Vec::new();
-    for r in &stats.rounds {
-        let mut per_team: BTreeMap<&str, usize> = BTreeMap::new();
-        for ps in r.player_states.values() {
-            *per_team.entry(ps.team.team_name.as_str()).or_default() += 1;
-        }
-        if team_names.len() != 2
-            || team_names
-                .iter()
-                .any(|t| per_team.get(t.as_str()).copied().unwrap_or(0) == 0)
-        {
-            one_sided.push(r.round_number);
+/// Players split into two teams: both `team_id` 1 and 2 have players
+/// (failed if one has none) and each roster, substitutes included, has a
+/// plausible size (suspect otherwise).
+///
+/// This is per map, not per round: the output has no per-round presence
+/// (`player_states` lists the same players every round). Counted by
+/// `team_id`, so identically named teams cannot trip it.
+fn two_teams(stats: &DemoStats) -> (Level, QualityCheck) {
+    const NAME: &str = "two_teams";
+    let mut roster: BTreeMap<i32, usize> = BTreeMap::from([(1, 0), (2, 0)]);
+    for p in stats.player_summaries.values() {
+        if let Some(t) = &p.team {
+            *roster.entry(t.team_id).or_default() += 1;
         }
     }
-    if !one_sided.is_empty() {
+    let detail = format!(
+        "players per team_id {}",
+        roster
+            .iter()
+            .map(|(t, n)| format!("{t}={n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if roster.len() != 2 || roster.values().any(|&n| n == 0) {
         return check(
             NAME,
             Level::Failed,
-            format!(
-                "{}/{} round(s) have no player on one of the teams (rounds {:?})",
-                one_sided.len(),
-                stats.rounds.len(),
-                one_sided
-            ),
+            format!("{detail}: one team has no players"),
         );
     }
-    let mut roster: BTreeMap<&str, usize> = BTreeMap::new();
-    for p in stats.player_summaries.values() {
-        if let Some(t) = &p.team {
-            *roster.entry(t.team_name.as_str()).or_default() += 1;
-        }
-    }
-    let odd: Vec<String> = roster
-        .iter()
-        .filter(|(_, &n)| !(MIN_TEAM_SIZE..=MAX_TEAM_SIZE).contains(&n))
-        .map(|(t, n)| format!("{t}={n}"))
-        .collect();
-    if odd.is_empty() {
-        check(NAME, Level::Ok, format!("players per team {roster:?}"))
-    } else {
-        check(
+    if roster
+        .values()
+        .any(|n| !(MIN_TEAM_SIZE..=MAX_TEAM_SIZE).contains(n))
+    {
+        return check(
             NAME,
             Level::Suspect,
-            format!(
-                "team size outside {MIN_TEAM_SIZE}..={MAX_TEAM_SIZE}: {}",
-                odd.join(", ")
-            ),
-        )
+            format!("{detail}: outside {MIN_TEAM_SIZE}..={MAX_TEAM_SIZE}"),
+        );
     }
+    check(NAME, Level::Ok, detail)
 }
 
 /// Enemy kills can never exceed deaths; deaths minus kills (suicides,
@@ -195,64 +184,84 @@ fn damage_when_kills(stats: &DemoStats) -> (Level, QualityCheck) {
     check(NAME, Level::Ok, detail)
 }
 
-/// Round winners, cumulative `round_score` and `final_score` agree.
-fn score_consistent(stats: &DemoStats) -> (Level, QualityCheck) {
-    const NAME: &str = "score_consistent";
-    let mut tally: BTreeMap<&str, i32> = stats.teams.keys().map(|t| (t.as_str(), 0)).collect();
-    let mut problems: Vec<String> = Vec::new();
-    for r in &stats.rounds {
-        match tally.get_mut(r.winner_team.as_str()) {
-            Some(n) => *n += 1,
-            None => problems.push(format!(
-                "round {} winner {:?} is not a team",
-                r.round_number, r.winner_team
-            )),
-        }
-        let running: BTreeMap<String, i32> =
-            tally.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-        if r.round_score != running {
-            problems.push(format!(
-                "round {} round_score {:?} != winners so far {:?}",
-                r.round_number, r.round_score, running
-            ));
-        }
-    }
-    let tally: BTreeMap<String, i32> = tally.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-    if stats.final_score != tally {
-        problems.push(format!(
-            "final_score {:?} != round winners {:?}",
-            stats.final_score, tally
-        ));
-    }
-    if problems.is_empty() {
-        check(
+/// Our `final_score` (round winners attributed to teams) against the
+/// engine's own team scores at the end of the last round. Same total but a
+/// different split means rounds were credited to the wrong team (a broken
+/// team split or side vote): failed. A different total (a backup restore
+/// replaying rounds, a truncated demo) is suspect. Unknown engine score:
+/// passes, saying so.
+fn score_matches_engine(stats: &DemoStats, engine: Option<&EngineFinal>) -> (Level, QualityCheck) {
+    const NAME: &str = "score_matches_engine";
+    let Some(engine) = engine else {
+        return check(
             NAME,
             Level::Ok,
-            format!("final_score {:?}", stats.final_score),
-        )
-    } else {
-        problems.truncate(3);
-        check(NAME, Level::Failed, problems.join("; "))
+            format!(
+                "engine score unavailable; final_score {:?}",
+                stats.final_score
+            ),
+        );
+    };
+    let detail = format!(
+        "final_score {:?}, engine {:?}",
+        stats.final_score, engine.score
+    );
+    if stats.final_score == engine.score {
+        return check(NAME, Level::Ok, detail);
     }
-}
-
-/// Every listed player played between 1 and all of the map's rounds.
-fn rounds_played_in_range(stats: &DemoStats) -> (Level, QualityCheck) {
-    const NAME: &str = "rounds_played_in_range";
-    let n = stats.rounds.len() as i32;
-    let bad: Vec<String> = stats
-        .player_summaries
-        .values()
-        .filter(|p| !(1..=n).contains(&p.rounds_played))
-        .map(|p| format!("{}={}", p.player_name, p.rounds_played))
-        .collect();
-    if bad.is_empty() {
-        check(NAME, Level::Ok, format!("all within 1..={n}"))
-    } else {
+    let ours: i32 = stats.final_score.values().sum();
+    let theirs: i32 = engine.score.values().sum();
+    if ours == theirs {
         check(
             NAME,
             Level::Failed,
-            format!("outside 1..={n}: {}", bad.join(", ")),
+            format!("{detail}: rounds credited to the wrong team"),
+        )
+    } else {
+        check(
+            NAME,
+            Level::Suspect,
+            format!("{detail}: different round totals"),
+        )
+    }
+}
+
+/// Whether `(winner, loser)` can end a map: regulation in MR12 or MR15
+/// (13-x / 16-x), overtime in MR3 halves (winner half+4+3k, loser
+/// half+3k..=half+2+3k), or a draw at half+3k (overtime disabled or the
+/// overtime limit reached).
+fn plausible_finish(winner: i32, loser: i32) -> bool {
+    [12, 15].iter().any(|&half| {
+        (winner == half + 1 && loser < half)
+            || (winner == loser && winner >= half && (winner - half) % 3 == 0)
+            || (winner >= half + 4
+                && (winner - half - 4) % 3 == 0
+                && (winner - 4..=winner - 2).contains(&loser))
+    })
+}
+
+/// The final score is one a map can end on (see `plausible_finish`), unless
+/// a team surrendered. Otherwise suspect: a forfeit, a demo that stops early,
+/// or rounds lost or duplicated by the parse.
+fn plausible_final_score(stats: &DemoStats, engine: Option<&EngineFinal>) -> (Level, QualityCheck) {
+    const NAME: &str = "plausible_final_score";
+    let mut s: Vec<i32> = stats.final_score.values().copied().collect();
+    s.sort_unstable_by(|a, b| b.cmp(a));
+    let (w, l) = (
+        s.first().copied().unwrap_or(0),
+        s.get(1).copied().unwrap_or(0),
+    );
+    let detail = format!("{w}-{l}");
+    if engine.is_some_and(|e| e.surrendered) {
+        return check(NAME, Level::Ok, format!("{detail} (surrender)"));
+    }
+    if s.len() == 2 && plausible_finish(w, l) {
+        check(NAME, Level::Ok, detail)
+    } else {
+        check(
+            NAME,
+            Level::Suspect,
+            format!("{detail} is not a regulation, overtime or draw finish"),
         )
     }
 }
@@ -299,7 +308,7 @@ mod tests {
         }
     }
 
-    /// A clean 5v5, 4 rounds (team_1 wins 3-1), 40 kills, 41 deaths.
+    /// A clean 5v5, 24 rounds (team_1 wins 13-11), 40 kills, 41 deaths.
     fn clean() -> DemoStats {
         let mut summaries = BTreeMap::new();
         let mut states = BTreeMap::new();
@@ -315,7 +324,7 @@ mod tests {
                     kills: 4,
                     deaths: if i == 0 { 5 } else { 4 },
                     damage_dealt: 420,
-                    rounds_played: 4,
+                    rounds_played: 24,
                     ..Default::default()
                 },
             );
@@ -329,7 +338,16 @@ mod tests {
                 },
             );
         }
-        let winners = ["team_1", "team_1", "team_2", "team_1"];
+        // team_1 wins 13-11.
+        let winners: Vec<&str> = (0..24)
+            .map(|i| {
+                if i % 2 == 0 || i == 23 {
+                    "team_1"
+                } else {
+                    "team_2"
+                }
+            })
+            .collect();
         let mut score = BTreeMap::from([("team_1".to_string(), 0), ("team_2".to_string(), 0)]);
         let rounds = winners
             .iter()
@@ -380,12 +398,26 @@ mod tests {
         s.player_summaries.values_mut()
     }
 
+    fn engine(s: &DemoStats) -> EngineFinal {
+        EngineFinal {
+            score: s.final_score.clone(),
+            surrendered: false,
+        }
+    }
+
+    fn check_status(s: &DemoStats, name: &str) -> String {
+        status_of(&assess(s, Some(&engine(s))), name)
+    }
+
     #[test]
     fn clean_match_passes_every_check() {
-        let r = assess(&clean());
+        let s = clean();
+        let r = assess(&s, Some(&engine(&s)));
         assert_eq!(r.status, STATUS_OK, "{r:?}");
         assert!(r.checks.iter().all(|c| c.passed));
         assert_eq!(r.checks.len(), 6);
+        // Without the engine score (re-checking a stats file) too.
+        assert_eq!(assess(&s, None).status, STATUS_OK);
     }
 
     #[test]
@@ -397,22 +429,16 @@ mod tests {
             p.kills = 0;
             p.damage_dealt = 0;
         }
-        for r in &mut s.rounds {
-            for ps in r.player_states.values_mut() {
-                ps.team = team(2);
-            }
-        }
-        let r = assess(&s);
+        let r = assess(&s, None);
         assert_eq!(r.status, STATUS_FAILED);
         for name in [
-            "teams_on_both_sides",
+            "two_teams",
             "kills_match_deaths",
             "damage_when_kills",
             "zero_impact_players",
         ] {
             assert_eq!(status_of(&r, name), STATUS_FAILED, "{name}");
         }
-        assert_eq!(status_of(&r, "score_consistent"), STATUS_OK);
     }
 
     #[test]
@@ -422,9 +448,79 @@ mod tests {
         for p in players(&mut s).skip(5).take(3) {
             p.team = Some(team(1));
         }
+        assert_eq!(check_status(&s, "two_teams"), STATUS_SUSPECT);
+    }
+
+    #[test]
+    fn identically_named_teams_are_told_apart_by_id() {
+        let mut s = clean();
+        for p in players(&mut s) {
+            if let Some(t) = p.team.as_mut() {
+                t.team_name = "team_X".to_string();
+            }
+        }
+        assert_eq!(check_status(&s, "two_teams"), STATUS_OK);
+    }
+
+    #[test]
+    fn engine_score_mismatch() {
+        let s = clean(); // 13-11
+        let swapped = EngineFinal {
+            score: BTreeMap::from([("team_1".to_string(), 11), ("team_2".to_string(), 13)]),
+            surrendered: false,
+        };
         assert_eq!(
-            status_of(&assess(&s), "teams_on_both_sides"),
+            status_of(&assess(&s, Some(&swapped)), "score_matches_engine"),
+            STATUS_FAILED
+        );
+        let more_rounds = EngineFinal {
+            score: BTreeMap::from([("team_1".to_string(), 13), ("team_2".to_string(), 12)]),
+            surrendered: false,
+        };
+        assert_eq!(
+            status_of(&assess(&s, Some(&more_rounds)), "score_matches_engine"),
             STATUS_SUSPECT
+        );
+    }
+
+    #[test]
+    fn plausible_finishes() {
+        for (w, l) in [
+            (13, 0),
+            (13, 11),
+            (16, 14),
+            (16, 12),
+            (19, 17),
+            (12, 12),
+            (15, 15),
+            (16, 10),
+        ] {
+            assert!(plausible_finish(w, l), "{w}-{l}");
+        }
+        for (w, l) in [
+            (13, 12),
+            (14, 10),
+            (16, 15),
+            (17, 14),
+            (9, 13),
+            (1, 0),
+            (12, 11),
+        ] {
+            assert!(!plausible_finish(w, l), "{w}-{l}");
+        }
+        let mut s = clean();
+        *s.final_score.get_mut("team_1").unwrap() = 8;
+        assert_eq!(
+            status_of(&assess(&s, None), "plausible_final_score"),
+            STATUS_SUSPECT
+        );
+        let surrender = EngineFinal {
+            score: s.final_score.clone(),
+            surrendered: true,
+        };
+        assert_eq!(
+            status_of(&assess(&s, Some(&surrender)), "plausible_final_score"),
+            STATUS_OK
         );
     }
 
@@ -432,13 +528,13 @@ mod tests {
     fn kills_vs_deaths() {
         let mut s = clean();
         players(&mut s).next().unwrap().kills = 10; // 46 kills > 41 deaths
-        assert_eq!(status_of(&assess(&s), "kills_match_deaths"), STATUS_FAILED);
+        assert_eq!(check_status(&s, "kills_match_deaths"), STATUS_FAILED);
 
         let mut s = clean();
         for p in players(&mut s).take(3) {
             p.kills = 0; // 28 kills / 41 deaths = 0.68
         }
-        assert_eq!(status_of(&assess(&s), "kills_match_deaths"), STATUS_SUSPECT);
+        assert_eq!(check_status(&s, "kills_match_deaths"), STATUS_SUSPECT);
 
         // Few deaths: no ratio judgement.
         let mut s = clean();
@@ -446,7 +542,7 @@ mod tests {
             p.kills = 0;
             p.deaths = (p.deaths > 4) as i32;
         }
-        assert_eq!(status_of(&assess(&s), "kills_match_deaths"), STATUS_OK);
+        assert_eq!(check_status(&s, "kills_match_deaths"), STATUS_OK);
     }
 
     #[test]
@@ -455,44 +551,13 @@ mod tests {
         for p in players(&mut s) {
             p.damage_dealt = 0;
         }
-        assert_eq!(status_of(&assess(&s), "damage_when_kills"), STATUS_FAILED);
+        assert_eq!(check_status(&s, "damage_when_kills"), STATUS_FAILED);
 
         let mut s = clean();
         for p in players(&mut s) {
             p.damage_dealt = 100; // 25 per kill
         }
-        assert_eq!(status_of(&assess(&s), "damage_when_kills"), STATUS_SUSPECT);
-    }
-
-    #[test]
-    fn score_mismatches_fail() {
-        let mut s = clean();
-        *s.final_score.get_mut("team_2").unwrap() = 5;
-        assert_eq!(status_of(&assess(&s), "score_consistent"), STATUS_FAILED);
-
-        let mut s = clean();
-        s.rounds[1].round_score.insert("team_2".to_string(), 1);
-        assert_eq!(status_of(&assess(&s), "score_consistent"), STATUS_FAILED);
-
-        let mut s = clean();
-        s.rounds[2].winner_team = "team_9".to_string();
-        assert_eq!(status_of(&assess(&s), "score_consistent"), STATUS_FAILED);
-    }
-
-    #[test]
-    fn rounds_played_beyond_round_count_fails() {
-        let mut s = clean();
-        players(&mut s).next().unwrap().rounds_played = 5;
-        assert_eq!(
-            status_of(&assess(&s), "rounds_played_in_range"),
-            STATUS_FAILED
-        );
-        let mut s = clean();
-        players(&mut s).next().unwrap().rounds_played = 0;
-        assert_eq!(
-            status_of(&assess(&s), "rounds_played_in_range"),
-            STATUS_FAILED
-        );
+        assert_eq!(check_status(&s, "damage_when_kills"), STATUS_SUSPECT);
     }
 
     #[test]
@@ -503,13 +568,10 @@ mod tests {
             p.damage_dealt = 0;
         };
         players(&mut s).take(1).for_each(zero);
-        assert_eq!(status_of(&assess(&s), "zero_impact_players"), STATUS_OK);
+        assert_eq!(check_status(&s, "zero_impact_players"), STATUS_OK);
         players(&mut s).take(3).for_each(zero);
-        assert_eq!(
-            status_of(&assess(&s), "zero_impact_players"),
-            STATUS_SUSPECT
-        );
+        assert_eq!(check_status(&s, "zero_impact_players"), STATUS_SUSPECT);
         players(&mut s).for_each(zero);
-        assert_eq!(status_of(&assess(&s), "zero_impact_players"), STATUS_FAILED);
+        assert_eq!(check_status(&s, "zero_impact_players"), STATUS_FAILED);
     }
 }

@@ -229,7 +229,7 @@ fn halftime_flash_does_not_merge_teams() {
         Ok(json) => {
             let old: portal_demo_stats::schema::DemoStats =
                 serde_json::from_slice(&json).expect("0.3.0 stats deserialize");
-            let report = portal_demo_stats::quality::assess(&old);
+            let report = portal_demo_stats::quality::assess(&old, None);
             assert_eq!(report.status, "failed", "{report:#?}");
         }
         Err(_) => eprintln!("skipping 0.3.0 comparison: {} missing", old.display()),

@@ -257,7 +257,7 @@ fn roundtrip(stats: &DemoStats) -> consumer::Cs2DemoStats {
 fn synthetic_output_deserializes_through_consumer_structs() {
     let mut stats = sample_stats();
     // The additive `quality` report must not break the schema-4 consumer.
-    stats.quality = Some(portal_demo_stats::quality::assess(&stats));
+    stats.quality = Some(portal_demo_stats::quality::assess(&stats, None));
     assert!(serde_json::to_string(&stats)
         .unwrap()
         .contains("\"quality\""));
