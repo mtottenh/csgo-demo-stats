@@ -63,6 +63,19 @@ Behavior notes:
   re-parse, move the old `stats/*.dem.stats.json` out of the stats directory.
   The portal-side procedure is in the API repo at
   `docs/runbooks/reparse-demos-rounds-played.md`.
+- **Round attribution of gap events** (changed in 0.4.0): a kill, hurt or
+  blind between a round's `round_end` and the next round's first
+  `round_start` (exit frags, late flashes, bomb-explosion deaths) counts
+  for the round that just ended, and its team numbers are read as that
+  round's teams. Before 0.4.0 such events went to the next round: that
+  round could show an extra kill/death (a player dying twice), and its
+  damage was capped against health left over from the gap. Totals of kills
+  and deaths do not change, but per-round `player_stats` / `events` and
+  `damage_dealt` / `utility_damage` / `adr` change slightly (e.g. +14 to
+  +100 damage for some players on the 2026-12-06 dust2 demo). **Re-parse
+  demos published by 0.3.x** (move their stats files aside) to get
+  consistent numbers; the de_ancient demo of 2026-12-06 must be re-parsed
+  regardless, as 0.3.0 merged its teams.
 - **Quality checks** (since 0.4.0, `src/quality.rs`, check set version 2):
   every parse is checked before it is written, and the result is added to
   the stats JSON as

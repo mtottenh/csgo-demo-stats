@@ -1028,7 +1028,12 @@ fn aggregate(
         if is_warmup(ev) {
             continue;
         }
-        let Some(round_idx) = round_of(ev.tick) else {
+        // Same rule as the team grouping: an event between a round_end and
+        // the next round's first round_start (exit frag, late flash, bomb
+        // death) belongs to the round that just ended. Crediting it to the
+        // next round gave that round an extra kill/death and started its
+        // health tracking from the gap damage instead of 100.
+        let Some(round_idx) = team_round_of(ev.tick) else {
             continue;
         };
         if health_round != Some(round_idx) {
@@ -1626,6 +1631,50 @@ mod tests {
         assert_eq!(team(SID_A).team_side, "CT");
         assert_eq!(stats.final_score[&team(SID_A).team_name], 2);
         assert_eq!(stats.rounds[1].winner_team, team(SID_A).team_name);
+    }
+
+    #[test]
+    fn gap_kills_and_damage_count_for_the_round_that_just_ended() {
+        let (md, mut events) = halftime_gap_fixture();
+        // Exit frag after round 1's round_end: A (CT) finishes B (T, 50 hp).
+        events.extend([
+            hurt(410, (SID_A, 3), (SID_B, 2), 80, 0),
+            ev(
+                "player_death",
+                410,
+                vec![
+                    ("attacker_steamid", Variant::U64(SID_A)),
+                    ("attacker_team_num", Variant::I32(3)),
+                    ("user_steamid", Variant::U64(SID_B)),
+                    ("user_team_num", Variant::I32(2)),
+                    ("weapon", Variant::String("ak47".to_string())),
+                    warmup(false),
+                ],
+            ),
+            // Round 2 proper: B (full health again) takes 100 from C.
+            hurt(720, (SID_C, 2), (SID_B, 3), 100, 0),
+        ]);
+        events.sort_by_key(|e| e.tick);
+        let on_team = samples(&[
+            (200, &[SID_A, SID_B, SID_C, SID_D]),
+            (600, &[SID_A, SID_B, SID_C, SID_D]),
+        ]);
+        let stats = run_aggregate(&md, &events, &on_team);
+        let a = SID_A.to_string();
+        let b = SID_B.to_string();
+        assert_eq!(
+            stats.rounds[0].player_stats[&a].kills, 1,
+            "exit frag in round 1"
+        );
+        assert_eq!(stats.rounds[0].player_stats[&b].deaths, 1);
+        assert_eq!(stats.rounds[1].player_stats[&a].kills, 0);
+        assert_eq!(stats.rounds[1].player_stats[&b].deaths, 0);
+        assert!(stats.rounds[1].events.is_empty());
+        // A: 50 in round 1 + the remaining 50 of the exit frag.
+        assert_eq!(stats.player_summaries[&a].damage_dealt, 100);
+        // C: 70 on D, and the full 100 on B in round 2 (not capped by the
+        // gap damage B took at the end of round 1).
+        assert_eq!(stats.player_summaries[&SID_C.to_string()].damage_dealt, 170);
     }
 
     #[test]
