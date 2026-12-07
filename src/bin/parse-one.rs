@@ -1,6 +1,10 @@
 //! Parse a single demo file and print a summary (and optionally the JSON).
 //!
 //! Usage: parse-one <demo.dem|demo.dem.bz2> [--json <out.json>]
+//!        parse-one --check-stats <file.stats.json>...
+//!
+//! `--check-stats` runs the quality checks on existing stats files (e.g.
+//! ones written before the checks existed) and exits 1 if any `failed`.
 
 use bzip2::read::MultiBzDecoder;
 use chrono::{DateTime, Utc};
@@ -9,6 +13,9 @@ use std::io::Read;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--check-stats") {
+        check_stats(&args[2..]);
+    }
     let Some(path) = args.get(1) else {
         eprintln!("usage: parse-one <demo.dem|demo.dem.bz2> [--json <out.json>]");
         std::process::exit(2);
@@ -108,8 +115,39 @@ fn main() {
         }
     );
 
+    if let Some(q) = &stats.quality {
+        println!("quality:    {} (checks v{})", q.status, q.version);
+        for c in &q.checks {
+            println!("  [{:<7}] {:<24} {}", c.status, c.name, c.detail);
+        }
+    }
+
     if let Some(out) = json_out {
         std::fs::write(&out, serde_json::to_vec_pretty(&stats).unwrap()).expect("write json");
         eprintln!("wrote {out}");
     }
+}
+
+fn check_stats(files: &[String]) -> ! {
+    let mut any_failed = false;
+    for f in files {
+        let stats: portal_demo_stats::schema::DemoStats = match std::fs::read(f)
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{f}: unreadable: {e}");
+                any_failed = true;
+                continue;
+            }
+        };
+        let q = portal_demo_stats::quality::assess(&stats, None);
+        any_failed |= q.status == portal_demo_stats::quality::STATUS_FAILED;
+        println!("{:<8} {f}", q.status);
+        for c in q.checks.iter().filter(|c| !c.passed) {
+            println!("  [{:<7}] {:<24} {}", c.status, c.name, c.detail);
+        }
+    }
+    std::process::exit(i32::from(any_failed));
 }

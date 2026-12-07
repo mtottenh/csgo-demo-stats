@@ -312,7 +312,7 @@ pub fn parse_demo_stats(
         }
     };
 
-    aggregate(
+    let (mut stats, engine) = aggregate(
         map_name,
         &output.player_md,
         &events,
@@ -320,7 +320,9 @@ pub fn parse_demo_stats(
         &on_team,
         original_file_name,
         fallback_date,
-    )
+    )?;
+    stats.quality = Some(crate::quality::assess(&stats, engine.as_ref()));
+    Ok(stats)
 }
 
 /// First pass: the game-event stream (with `team_num` attached to each
@@ -336,6 +338,9 @@ fn parse_events(demo_bytes: &[u8], huf: &[(u8, u8)]) -> Result<DemoOutput, Strin
         "is_warmup_period".to_string(),
         "round_start_time".to_string(),
         "game_time".to_string(),
+        // Team entity props: every event gets `t_<name>` / `ct_<name>`.
+        "team_rounds_total".to_string(),
+        "team_surrendered".to_string(),
     ];
     let real_player_props = rm_user_friendly_names(&friendly_player_props)
         .map_err(|e| format!("bad player prop name: {e:?}"))?;
@@ -478,6 +483,16 @@ fn sample_on_team(
     Ok(samples)
 }
 
+/// The engine's view of the result at the end of the last live round, for
+/// the quality checks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineFinal {
+    /// Team score (CCSTeam.m_iScore) keyed by our team name.
+    pub score: BTreeMap<String, i32>,
+    /// Either team's m_bSurrendered.
+    pub surrendered: bool,
+}
+
 /// One live (non-warmup) round, in order.
 #[derive(Debug, Clone, PartialEq)]
 struct LiveRound {
@@ -487,6 +502,15 @@ struct LiveRound {
     /// Tick of the round's `round_start` (event_time fallback); falls back to
     /// the previous round's end tick (0 for the first round).
     start_tick: i32,
+    /// Tick of the FIRST non-warmup `round_start` in the round's window,
+    /// else the previous round's end tick. Events before it (after the
+    /// previous `round_end`) still carry the previous round's teams: a
+    /// halftime / overtime side swap happens at the first restart. A
+    /// mid-round backup restore or `mp_restartgame` adds further
+    /// `round_start`s to the same window (the parser emits `round_end` only
+    /// when the round counter advances); those come after the swap, so the
+    /// boundary must be the first one, not `start_tick`.
+    teams_from_tick: i32,
     /// Tick at which the players taking part in the round are sampled: the
     /// round's last non-warmup `round_freeze_end`, else its `round_start`.
     /// `None` when the round has neither event (then everyone is credited).
@@ -526,11 +550,13 @@ fn live_rounds(events: &[&GameEvent]) -> Result<Vec<LiveRound>, String> {
         let lo = prev_end.unwrap_or(i32::MIN);
         let in_window = |t: &i32| *t > lo && *t <= end_tick;
         let start = round_start_ticks.iter().copied().rfind(in_window);
+        let first_start = round_start_ticks.iter().copied().find(in_window);
         let freeze_end = freeze_end_ticks.iter().copied().rfind(in_window);
         rounds.push(LiveRound {
             end_tick,
             winner,
             start_tick: start.unwrap_or(prev_end.unwrap_or(0)),
+            teams_from_tick: first_start.unwrap_or(prev_end.unwrap_or(0)),
             sample_tick: freeze_end.or(start),
         });
         prev_end = Some(end_tick);
@@ -586,6 +612,117 @@ fn rounds_played_source(n_rounds: usize, fallback_rounds: usize) -> &'static str
     }
 }
 
+/// Partition the players mentioned in live events into two teams (groups 0
+/// and 1) from `(round, steamid, side)` mentions.
+///
+/// Two players on the same side of a round are evidence for "same team"
+/// (+1 per round), on opposite sides for "opponents" (-1 per round). Players
+/// are placed greedily, most-evidenced first, starting from the most
+/// mentioned player, then each player is re-checked against everyone else
+/// until stable. For consistent mentions this is exactly the split into the
+/// two connected sets of teammates; unlike a plain union of same-side
+/// buckets, a stray inconsistent mention (a player read on the wrong side of
+/// a round) is outvoted instead of merging both teams into one.
+///
+/// Players with no evidence relative to anyone else are left out (the caller
+/// attaches them by end-of-match team). Deterministic: ties break on the
+/// smallest SteamID.
+fn split_teams(mentions: &[(usize, u64, Side)]) -> AHashMap<u64, usize> {
+    let mut buckets: BTreeMap<(usize, bool), Vec<u64>> = BTreeMap::new();
+    for &(round, sid, side) in mentions {
+        buckets
+            .entry((round, side == Side::Ct))
+            .or_default()
+            .push(sid);
+    }
+    for b in buckets.values_mut() {
+        b.sort_unstable();
+        b.dedup();
+    }
+    let mut sids: Vec<u64> = mentions.iter().map(|m| m.1).collect();
+    sids.sort_unstable();
+    sids.dedup();
+    let n = sids.len();
+    let idx: AHashMap<u64, usize> = sids.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+
+    // Pairwise affinity and per-player number of mentioned rounds.
+    let mut w = vec![0i32; n * n];
+    let mut rounds_seen: AHashSet<(usize, usize)> = AHashSet::default();
+    for (&(round, ct), members) in &buckets {
+        for (k, &a) in members.iter().enumerate() {
+            let ia = idx[&a];
+            rounds_seen.insert((round, ia));
+            for &b in &members[k + 1..] {
+                let ib = idx[&b];
+                w[ia * n + ib] += 1;
+                w[ib * n + ia] += 1;
+            }
+            // Opponents: the other side of the same round (count each pair
+            // once, from the CT bucket).
+            if ct {
+                if let Some(other) = buckets.get(&(round, false)) {
+                    for &b in other {
+                        let ib = idx[&b];
+                        if ib != ia {
+                            w[ia * n + ib] -= 1;
+                            w[ib * n + ia] -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut weight = vec![0usize; n];
+    for &(_, i) in &rounds_seen {
+        weight[i] += 1;
+    }
+
+    // +1 = group 0, -1 = group 1, 0 = unplaced.
+    let mut sign = vec![0i32; n];
+    let pull = |sign: &[i32], u: usize| -> i32 {
+        (0..n)
+            .filter(|&a| a != u)
+            .map(|a| w[u * n + a] * sign[a])
+            .sum()
+    };
+    let Some(seed) = (0..n).max_by_key(|&i| (weight[i], std::cmp::Reverse(i))) else {
+        return AHashMap::default();
+    };
+    sign[seed] = 1;
+    loop {
+        let best = (0..n)
+            .filter(|&u| sign[u] == 0)
+            .map(|u| (u, pull(&sign, u)))
+            .filter(|&(_, p)| p != 0)
+            .max_by_key(|&(u, p)| (p.abs(), std::cmp::Reverse(u)));
+        let Some((u, p)) = best else { break };
+        sign[u] = p.signum();
+    }
+    // Local refinement: move any player whose evidence now points the other
+    // way. Bounded; consistent input never moves anyone.
+    for _ in 0..n.max(1) {
+        let mut changed = false;
+        for u in 0..n {
+            if sign[u] == 0 {
+                continue;
+            }
+            let p = pull(&sign, u);
+            if p != 0 && p.signum() != sign[u] {
+                sign[u] = p.signum();
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    sids.iter()
+        .enumerate()
+        .filter(|&(i, _)| sign[i] != 0)
+        .map(|(i, &sid)| (sid, if sign[i] > 0 { 0 } else { 1 }))
+        .collect()
+}
+
 fn aggregate(
     map_name: String,
     player_md: &[PlayerEndMetaData],
@@ -594,7 +731,7 @@ fn aggregate(
     on_team: &OnTeamSamples,
     original_file_name: &str,
     fallback_date: DateTime<Utc>,
-) -> Result<DemoStats, String> {
+) -> Result<(DemoStats, Option<EngineFinal>), String> {
     // ---- Player registry (from end-of-match metadata) --------------------
     // group 0 = CT at match end (engine team 3), group 1 = T at match end.
     let mut end_team: AHashMap<u64, i32> = AHashMap::default();
@@ -640,12 +777,31 @@ fn aggregate(
     // Tick the round started at (for event_time fallback).
     let start_tick_of = |round_idx: usize| -> i32 { live[round_idx].start_tick };
 
+    // Round whose team assignment an event's `team_num` reflects. An event
+    // between a round's `round_end` and the next `round_start` (exit frags,
+    // a flash popping after the round was decided, bomb-explosion deaths)
+    // falls in the NEXT round's window, but the teams are still the ones of
+    // the round that just ended: the side swap at halftime / in overtime
+    // happens at the restart, i.e. at the next `round_start`. Attributing
+    // such an event's team_num to the next round put one player on both
+    // sides of a post-swap round and merged both teams into one.
+    let team_round_of = |tick: i32| -> Option<usize> {
+        let idx = round_of(tick)?;
+        Some(if idx > 0 && tick < live[idx].teams_from_tick {
+            idx - 1
+        } else {
+            idx
+        })
+    };
+
     // ---- Team grouping ----------------------------------------------------
     // Sides swap at halftime (and in OT), so a player's absolute team number
-    // is only meaningful within a round. Union-find players sharing a
-    // (round, side) bucket: teammates stay teammates across side swaps, and
-    // players who left mid-match still group correctly. The mentions also
-    // feed the per-round side vote below.
+    // is only meaningful within a round. Players sharing a (round, side)
+    // bucket are teammates and players on opposite sides of a round are
+    // opponents; `split_teams` partitions on that evidence by weight, so one
+    // inconsistent mention cannot merge the teams. Teammates stay teammates
+    // across side swaps, and players who left mid-match still group
+    // correctly. The mentions also feed the per-round side vote below.
     let mut mentions: Vec<(usize, u64, Side)> = Vec::new(); // (round, steamid, side)
     for ev in events {
         if is_warmup(ev)
@@ -656,7 +812,7 @@ fn aggregate(
         {
             continue;
         }
-        let Some(round_idx) = round_of(ev.tick) else {
+        let Some(round_idx) = team_round_of(ev.tick) else {
             continue;
         };
         for prefix in ["user", "attacker", "assister"] {
@@ -671,15 +827,8 @@ fn aggregate(
         }
     }
 
-    fn find(uf: &mut [usize], mut x: usize) -> usize {
-        while uf[x] != x {
-            uf[x] = uf[uf[x]];
-            x = uf[x];
-        }
-        x
-    }
-
-    let group_of: AHashMap<u64, usize> = if mentions.is_empty() {
+    let split = split_teams(&mentions);
+    let group_of: AHashMap<u64, usize> = if split.is_empty() {
         // No usable events (degenerate demo): group by end-of-match team.
         end_team
             .iter()
@@ -696,37 +845,12 @@ fn aggregate(
             s.dedup();
             s
         };
-        let index: AHashMap<u64, usize> = sids.iter().enumerate().map(|(i, &s)| (s, i)).collect();
-        let mut uf: Vec<usize> = (0..sids.len()).collect();
-        let mut buckets: AHashMap<(usize, bool), usize> = AHashMap::default();
-        for &(round_idx, sid, side) in &mentions {
-            let i = index[&sid];
-            match buckets.get(&(round_idx, side == Side::Ct)) {
-                Some(&rep) => {
-                    let (a, b) = (find(&mut uf, rep), find(&mut uf, i));
-                    uf[a] = b;
-                }
-                None => {
-                    buckets.insert((round_idx, side == Side::Ct), i);
-                }
-            }
-        }
-        let mut comp_members: AHashMap<usize, Vec<usize>> = AHashMap::default();
-        for i in 0..sids.len() {
-            let r = find(&mut uf, i);
-            comp_members.entry(r).or_default().push(i);
-        }
-        let mut comps: Vec<(usize, Vec<usize>)> = comp_members.into_iter().collect();
-        comps.sort_by_key(|(_, m)| std::cmp::Reverse(m.len()));
-        let root_a = comps.first().map(|c| c.0);
-        let root_b = comps.get(1).map(|c| c.0);
-        // Majority end-of-match team number of a component (for attaching
-        // event-less players).
-        let majority_end_team = |members: Option<&Vec<usize>>| -> Option<i32> {
-            let members = members?;
+        // Majority end-of-match team number of a group (for attaching
+        // players the events could not place).
+        let majority_end_team = |group: usize| -> Option<i32> {
             let (mut two, mut three) = (0, 0);
-            for &i in members {
-                match end_team.get(&sids[i]) {
+            for (sid, _) in split.iter().filter(|(_, &g)| g == group) {
+                match end_team.get(sid) {
                     Some(2) => two += 1,
                     Some(3) => three += 1,
                     _ => {}
@@ -738,30 +862,29 @@ fn aggregate(
                 std::cmp::Ordering::Equal => None,
             }
         };
-        let maj_a = majority_end_team(comps.first().map(|c| &c.1));
-        let maj_b = majority_end_team(comps.get(1).map(|c| &c.1));
+        let maj = [majority_end_team(0), majority_end_team(1)];
 
         let mut group_of = AHashMap::default();
         let mut group_sizes = [0usize, 0usize];
-        for (i, &sid) in sids.iter().enumerate() {
-            let root = find(&mut uf, i);
-            let group = if Some(root) == root_a {
+        for (_, &g) in split.iter() {
+            group_sizes[g] += 1;
+        }
+        for &sid in &sids {
+            if let Some(&g) = split.get(&sid) {
+                group_of.insert(sid, g);
+                continue;
+            }
+            // Event-less player: attach via end-of-match team majority,
+            // falling back to the smaller group.
+            let et = end_team.get(&sid).copied();
+            let group = if et.is_some() && et == maj[0] {
                 0
-            } else if Some(root) == root_b {
+            } else if et.is_some() && et == maj[1] {
                 1
+            } else if group_sizes[0] <= group_sizes[1] {
+                0
             } else {
-                // Event-less player: attach via end-of-match team majority,
-                // falling back to the smaller group.
-                let et = end_team.get(&sid).copied();
-                if et.is_some() && et == maj_a {
-                    0
-                } else if et.is_some() && et == maj_b {
-                    1
-                } else if group_sizes[0] <= group_sizes[1] {
-                    0
-                } else {
-                    1
-                }
+                1
             };
             group_sizes[group] += 1;
             group_of.insert(sid, group);
@@ -840,9 +963,11 @@ fn aggregate(
     // of the legacy service this replaces); with a `team_X_vs_team_Y`
     // filename, team_id 1 additionally takes the first name.
     let group_of_team1: usize = if group0_side[0] == Side::Ct { 0 } else { 1 };
+    // Identical names (`team_X_vs_team_X`) would collapse both teams into
+    // one key of `teams` / `final_score`: use the generic names instead.
     let (team1_name, team2_name) = match team_names_from_filename(original_file_name) {
-        Some((a, b)) => (a, b),
-        None => ("team_1".to_string(), "team_2".to_string()),
+        Some((a, b)) if a != b => (a, b),
+        _ => ("team_1".to_string(), "team_2".to_string()),
     };
     // team_by_group[group] -> (team_id, name)
     let team_of_group = |group: usize| -> (i32, &str) {
@@ -903,7 +1028,12 @@ fn aggregate(
         if is_warmup(ev) {
             continue;
         }
-        let Some(round_idx) = round_of(ev.tick) else {
+        // Same rule as the team grouping: an event between a round_end and
+        // the next round's first round_start (exit frag, late flash, bomb
+        // death) belongs to the round that just ended. Crediting it to the
+        // next round gave that round an extra kill/death and started its
+        // health tracking from the gap damage instead of 100.
+        let Some(round_idx) = team_round_of(ev.tick) else {
             continue;
         };
         if health_round != Some(round_idx) {
@@ -1187,26 +1317,55 @@ fn aggregate(
         .map(|&g| (team_of_group(g).1.to_string(), score[g]))
         .collect();
 
+    // ---- Engine's own final score -----------------------------------------
+    // The team entities' m_iScore (`t_/ct_team_rounds_total`) on the last
+    // live round_end, which already includes that round. The team on T at
+    // the end is the group on T in the last round.
+    let engine = events
+        .iter()
+        .rfind(|e| e.name == "round_end" && !is_warmup(e) && e.tick == live[n_rounds - 1].end_tick)
+        .and_then(|e| {
+            let t = field_i32(e, "t_team_rounds_total")?;
+            let ct = field_i32(e, "ct_team_rounds_total")?;
+            let surrendered = field_bool(e, "t_team_surrendered").unwrap_or(false)
+                || field_bool(e, "ct_team_surrendered").unwrap_or(false);
+            let score = [0usize, 1]
+                .iter()
+                .map(|&g| {
+                    let side = side_of_group(g, n_rounds - 1);
+                    (
+                        team_of_group(g).1.to_string(),
+                        if side == Side::T { t } else { ct },
+                    )
+                })
+                .collect();
+            Some(EngineFinal { score, surrendered })
+        });
+
     // ---- Top level --------------------------------------------------------
     let match_date = date_from_filename(original_file_name).unwrap_or(fallback_date);
     let match_id = match_id_for(original_file_name, &match_date);
 
-    Ok(DemoStats {
-        schema_version: SCHEMA_VERSION,
-        map: map_name,
-        match_date: match_date.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        demo_file: original_file_name.to_string(),
-        match_id,
-        teams,
-        final_score,
-        rounds_played_source: rounds_played_source(n_rounds, fallback_rounds).to_string(),
-        rounds_played_fallback_rounds: fallback_rounds as i32,
-        player_summaries: summaries
-            .into_iter()
-            .map(|(sid, s)| (sid.to_string(), s))
-            .collect(),
-        rounds,
-    })
+    Ok((
+        DemoStats {
+            schema_version: SCHEMA_VERSION,
+            map: map_name,
+            match_date: match_date.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            demo_file: original_file_name.to_string(),
+            match_id,
+            teams,
+            final_score,
+            rounds_played_source: rounds_played_source(n_rounds, fallback_rounds).to_string(),
+            rounds_played_fallback_rounds: fallback_rounds as i32,
+            player_summaries: summaries
+                .into_iter()
+                .map(|(sid, s)| (sid.to_string(), s))
+                .collect(),
+            rounds,
+            quality: None,
+        },
+        engine,
+    ))
 }
 
 #[cfg(test)]
@@ -1347,6 +1506,267 @@ mod tests {
             Utc::now(),
         )
         .unwrap()
+        .0
+    }
+
+    fn blind(tick: i32, attacker: (u64, i32), victim: (u64, i32)) -> GameEvent {
+        ev(
+            "player_blind",
+            tick,
+            vec![
+                ("attacker_steamid", Variant::U64(attacker.0)),
+                ("attacker_team_num", Variant::I32(attacker.1)),
+                ("user_steamid", Variant::U64(victim.0)),
+                ("user_team_num", Variant::I32(victim.1)),
+                ("blind_duration", Variant::F32(2.0)),
+                warmup(false),
+            ],
+        )
+    }
+
+    /// Two-round "half" with a side swap in between, mirroring the
+    /// 2026-12-06 de_ancient demo (match 5 map 2): team {A, C} is CT in
+    /// round 1 and T in round 2, team {B, D} the reverse. A flash thrown at
+    /// the end of round 1 pops AFTER its `round_end` but before the swap at
+    /// the next `round_start`, so its `player_blind` carries the round-1
+    /// teams while falling in round 2's event window.
+    fn halftime_gap_fixture() -> (Vec<PlayerEndMetaData>, Vec<GameEvent>) {
+        let md = vec![
+            md(SID_A, "A", 2),
+            md(SID_B, "B", 3),
+            md(SID_C, "C", 2),
+            md(SID_D, "D", 3),
+        ];
+        let events = vec![
+            // Round 1: A, C = CT (3); B, D = T (2).
+            ev("round_start", 100, vec![warmup(false)]),
+            ev("round_freeze_end", 200, vec![warmup(false)]),
+            hurt(300, (SID_A, 3), (SID_B, 2), 50, 50),
+            hurt(310, (SID_D, 2), (SID_C, 3), 40, 60),
+            round_end(400, "CT", false),
+            // Halftime gap: B's flash pops with pre-swap teams.
+            blind(420, (SID_B, 2), (SID_A, 3)),
+            blind(420, (SID_B, 2), (SID_D, 2)),
+            // Round 2: swapped, A, C = T (2); B, D = CT (3).
+            ev("round_start", 500, vec![warmup(false)]),
+            ev("round_freeze_end", 600, vec![warmup(false)]),
+            hurt(700, (SID_B, 3), (SID_A, 2), 60, 40),
+            hurt(710, (SID_C, 2), (SID_D, 3), 70, 30),
+            round_end(800, "T", false),
+        ];
+        (md, events)
+    }
+
+    #[test]
+    fn event_between_round_end_and_side_swap_keeps_teams_apart() {
+        let (md, events) = halftime_gap_fixture();
+        let on_team = samples(&[
+            (200, &[SID_A, SID_B, SID_C, SID_D]),
+            (600, &[SID_A, SID_B, SID_C, SID_D]),
+        ]);
+        let stats = run_aggregate(&md, &events, &on_team);
+        let team = |sid: u64| {
+            stats.player_summaries[&sid.to_string()]
+                .team
+                .clone()
+                .unwrap()
+                .team_id
+        };
+        assert_eq!(team(SID_A), team(SID_C));
+        assert_eq!(team(SID_B), team(SID_D));
+        assert_ne!(team(SID_A), team(SID_B));
+        // Every round has both teams, and damage between them counts.
+        for r in &stats.rounds {
+            let ids: AHashSet<i32> = r.player_states.values().map(|p| p.team.team_id).collect();
+            assert_eq!(ids.len(), 2, "round {} has one team", r.round_number);
+        }
+        let dmg = |sid: u64| stats.player_summaries[&sid.to_string()].damage_dealt;
+        assert_eq!(
+            (dmg(SID_A), dmg(SID_B), dmg(SID_C), dmg(SID_D)),
+            (50, 60, 70, 40)
+        );
+        // Round 1 won by CT = team {A, C}; round 2 by T = also team {A, C}.
+        assert_eq!(stats.final_score.values().copied().max(), Some(2));
+        assert_eq!(stats.teams["team_A"].team_side, "CT");
+    }
+
+    /// As `halftime_gap_fixture`, but round 2 is restarted mid-round (MatchZy
+    /// backup restore / `mp_restartgame`): its window holds two
+    /// `round_start`s. Events of the aborted attempt (between the two) are
+    /// post-swap and belong to round 2, not to the gap.
+    #[test]
+    fn restart_after_the_swap_keeps_aborted_attempt_in_the_new_half() {
+        let (md, mut events) = halftime_gap_fixture();
+        // Aborted first attempt of round 2, post-swap teams, then a restart.
+        events.extend([
+            ev("round_start", 440, vec![warmup(false)]),
+            ev("round_freeze_end", 450, vec![warmup(false)]),
+            hurt(460, (SID_B, 3), (SID_A, 2), 10, 90),
+            hurt(461, (SID_D, 3), (SID_C, 2), 10, 90),
+            hurt(462, (SID_A, 2), (SID_D, 3), 10, 90),
+            hurt(463, (SID_C, 2), (SID_B, 3), 10, 90),
+            hurt(464, (SID_A, 2), (SID_B, 3), 10, 80),
+            hurt(465, (SID_C, 2), (SID_D, 3), 10, 80),
+        ]);
+        events.sort_by_key(|e| e.tick);
+        let refs: Vec<&GameEvent> = events.iter().collect();
+        let live = live_rounds(&refs).unwrap();
+        assert_eq!(live[1].teams_from_tick, 440, "first round_start");
+        assert_eq!(live[1].start_tick, 500, "last round_start");
+        let on_team = samples(&[
+            (200, &[SID_A, SID_B, SID_C, SID_D]),
+            (600, &[SID_A, SID_B, SID_C, SID_D]),
+        ]);
+        let stats = run_aggregate(&md, &events, &on_team);
+        let team = |sid: u64| {
+            stats.player_summaries[&sid.to_string()]
+                .team
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(team(SID_A), team(SID_C));
+        assert_eq!(team(SID_B), team(SID_D));
+        assert_ne!(team(SID_A).team_id, team(SID_B).team_id);
+        // {A, C}: CT in round 1 (won by CT), T in round 2 (won by T).
+        assert_eq!(team(SID_A).team_side, "CT");
+        assert_eq!(stats.final_score[&team(SID_A).team_name], 2);
+        assert_eq!(stats.rounds[1].winner_team, team(SID_A).team_name);
+    }
+
+    #[test]
+    fn gap_kills_and_damage_count_for_the_round_that_just_ended() {
+        let (md, mut events) = halftime_gap_fixture();
+        // Exit frag after round 1's round_end: A (CT) finishes B (T, 50 hp).
+        events.extend([
+            hurt(410, (SID_A, 3), (SID_B, 2), 80, 0),
+            ev(
+                "player_death",
+                410,
+                vec![
+                    ("attacker_steamid", Variant::U64(SID_A)),
+                    ("attacker_team_num", Variant::I32(3)),
+                    ("user_steamid", Variant::U64(SID_B)),
+                    ("user_team_num", Variant::I32(2)),
+                    ("weapon", Variant::String("ak47".to_string())),
+                    warmup(false),
+                ],
+            ),
+            // Round 2 proper: B (full health again) takes 100 from C.
+            hurt(720, (SID_C, 2), (SID_B, 3), 100, 0),
+        ]);
+        events.sort_by_key(|e| e.tick);
+        let on_team = samples(&[
+            (200, &[SID_A, SID_B, SID_C, SID_D]),
+            (600, &[SID_A, SID_B, SID_C, SID_D]),
+        ]);
+        let stats = run_aggregate(&md, &events, &on_team);
+        let a = SID_A.to_string();
+        let b = SID_B.to_string();
+        assert_eq!(
+            stats.rounds[0].player_stats[&a].kills, 1,
+            "exit frag in round 1"
+        );
+        assert_eq!(stats.rounds[0].player_stats[&b].deaths, 1);
+        assert_eq!(stats.rounds[1].player_stats[&a].kills, 0);
+        assert_eq!(stats.rounds[1].player_stats[&b].deaths, 0);
+        assert!(stats.rounds[1].events.is_empty());
+        // A: 50 in round 1 + the remaining 50 of the exit frag.
+        assert_eq!(stats.player_summaries[&a].damage_dealt, 100);
+        // C: 70 on D, and the full 100 on B in round 2 (not capped by the
+        // gap damage B took at the end of round 1).
+        assert_eq!(stats.player_summaries[&SID_C.to_string()].damage_dealt, 170);
+    }
+
+    #[test]
+    fn engine_final_score_is_mapped_to_teams_by_final_side() {
+        let (md, mut events) = halftime_gap_fixture();
+        // Last round_end: {A, C} are T at the end and have 2, {B, D} CT 0.
+        let last = events.iter_mut().rfind(|e| e.name == "round_end").unwrap();
+        for (n, v) in [
+            ("t_team_rounds_total", Variant::I32(2)),
+            ("ct_team_rounds_total", Variant::I32(0)),
+            ("t_team_surrendered", Variant::Bool(false)),
+            ("ct_team_surrendered", Variant::Bool(false)),
+        ] {
+            last.fields.push(EventField {
+                name: n.to_string(),
+                data: Some(v),
+            });
+        }
+        let refs: Vec<&GameEvent> = events.iter().collect();
+        let live = live_rounds(&refs).unwrap();
+        let (stats, engine) = aggregate(
+            "de_x".to_string(),
+            &md,
+            &refs,
+            &live,
+            &OnTeamSamples::default(),
+            "2026-12-06_21-39-53_5_de_x_team_A_vs_team_B.dem",
+            Utc::now(),
+        )
+        .unwrap();
+        let engine = engine.expect("engine score");
+        assert_eq!(engine.score, stats.final_score);
+        assert_eq!(engine.score["team_A"], 2);
+        assert!(!engine.surrendered);
+    }
+
+    #[test]
+    fn identically_named_teams_fall_back_to_generic_names() {
+        let (md, events) = halftime_gap_fixture();
+        let refs: Vec<&GameEvent> = events.iter().collect();
+        let live = live_rounds(&refs).unwrap();
+        let (stats, _) = aggregate(
+            "de_x".to_string(),
+            &md,
+            &refs,
+            &live,
+            &OnTeamSamples::default(),
+            "2026-12-06_21-39-53_5_de_x_team_X_vs_team_X.dem",
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(stats.teams.keys().collect::<Vec<_>>(), ["team_1", "team_2"]);
+        assert_eq!(stats.final_score.len(), 2);
+    }
+
+    #[test]
+    fn split_teams_outvotes_a_stray_wrong_side_mention() {
+        // Rounds 0..3: {A, C} on CT, {B, D} on T. One bad mention puts A on
+        // T in round 1; a plain union of same-side buckets merged everyone.
+        let mut m = Vec::new();
+        for r in 0..3 {
+            m.push((r, SID_A, Side::Ct));
+            m.push((r, SID_C, Side::Ct));
+            m.push((r, SID_B, Side::T));
+            m.push((r, SID_D, Side::T));
+        }
+        m.push((1, SID_A, Side::T));
+        let g = split_teams(&m);
+        assert_eq!(g.len(), 4);
+        assert_eq!(g[&SID_A], g[&SID_C]);
+        assert_eq!(g[&SID_B], g[&SID_D]);
+        assert_ne!(g[&SID_A], g[&SID_B]);
+    }
+
+    #[test]
+    fn split_teams_follows_side_swaps_and_skips_isolated_players() {
+        // Swap after round 0; E only ever appears alone (no evidence).
+        let m = vec![
+            (0, SID_A, Side::Ct),
+            (0, SID_B, Side::T),
+            (1, SID_A, Side::T),
+            (1, SID_C, Side::T),
+            (1, SID_B, Side::Ct),
+            (2, SID_D, Side::Ct),
+            (2, SID_C, Side::T),
+            (3, STEAMID64_MIN + 5, Side::T),
+        ];
+        let g = split_teams(&m);
+        assert_eq!(g[&SID_A], g[&SID_C]);
+        assert_eq!(g[&SID_B], g[&SID_D]);
+        assert_ne!(g[&SID_A], g[&SID_B]);
+        assert!(!g.contains_key(&(STEAMID64_MIN + 5)));
     }
 
     #[test]
@@ -1394,6 +1814,7 @@ mod tests {
                 end_tick: (i as i32 + 1) * 100,
                 winner: Side::Ct,
                 start_tick: 0,
+                teams_from_tick: 0,
                 sample_tick,
             })
             .collect();

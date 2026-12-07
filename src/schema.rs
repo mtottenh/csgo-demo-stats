@@ -43,6 +43,34 @@ pub struct DemoStats {
     /// Keyed by SteamID64 (as string).
     pub player_summaries: BTreeMap<String, PlayerSummary>,
     pub rounds: Vec<RoundData>,
+    /// Plausibility checks run on this parse (see `quality.rs`). Additive:
+    /// schema_version 4 consumers ignore it. Absent in files written before
+    /// 0.4.0. A parse with `status: "failed"` is not published as a stats
+    /// file at all (it goes to `stats/rejected/`), so a served file is
+    /// always `ok` or `suspect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityReport>,
+}
+
+/// Result of the parse quality checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QualityReport {
+    /// Version of the check set / thresholds (`quality::QUALITY_VERSION`).
+    pub version: i32,
+    /// Worst check status: `"ok"`, `"suspect"` or `"failed"`.
+    pub status: String,
+    pub checks: Vec<QualityCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QualityCheck {
+    pub name: String,
+    /// `status == "ok"`.
+    pub passed: bool,
+    /// `"ok"`, `"suspect"` or `"failed"`.
+    pub status: String,
+    /// Human-readable numbers behind the verdict.
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

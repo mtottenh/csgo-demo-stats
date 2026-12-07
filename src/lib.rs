@@ -7,6 +7,7 @@
 pub mod config;
 pub mod http;
 pub mod parse;
+pub mod quality;
 pub mod s3;
 pub mod scanner;
 pub mod schema;
