@@ -63,29 +63,45 @@ Behavior notes:
   re-parse, move the old `stats/*.dem.stats.json` out of the stats directory.
   The portal-side procedure is in the API repo at
   `docs/runbooks/reparse-demos-rounds-played.md`.
-- **Quality checks** (since 0.4.0, `src/quality.rs`): every parse is checked
-  before it is written, and the result is added to the stats JSON as
+- **Quality checks** (since 0.4.0, `src/quality.rs`, check set version 2):
+  every parse is checked before it is written, and the result is added to
+  the stats JSON as
   `quality: {version, status, checks: [{name, passed, status, detail}]}`.
   This is additive; `schema_version` stays 4. `status` is the worst check:
   `ok`, `suspect` (implausible but possible) or `failed` (cannot describe a
-  real match). Checks: `teams_on_both_sides` (failed if a team has no player
-  in any round; suspect if a team has fewer than 3 or more than 8 players),
-  `kills_match_deaths` (failed if kills > deaths, or 0 kills with 10+ deaths;
-  suspect if kills < 0.85 x deaths), `damage_when_kills` (failed if 0 damage
-  with kills or 10+ deaths; suspect if damage per kill is outside 60-250
-  with 10+ kills), `score_consistent` (round winners, `round_score` and
-  `final_score` agree; failed otherwise), `rounds_played_in_range` (each
-  player in 1..=rounds; failed otherwise), `zero_impact_players` (players
-  with deaths but no kills and no damage: failed if that is every player,
-  suspect if 3 or more). A `failed` parse is **not published**: it is
-  written to `stats/rejected/` (not served), logged at error as `REJECTED`,
-  and its parse budget is spent (delete its entry from `parse-attempts.json`
-  to re-parse after a fix). Metrics: `portal_demo_stats_parse_quality_total{status}`
-  per parse and `portal_demo_stats_stats_files{quality}` gauges. To audit
-  existing stats files: `parse-one --check-stats stats/*.stats.json`.
+  real match). Checks:
+  - `two_teams`: per map, by `team_id`. Failed if a team has no players;
+    suspect if a team has fewer than 3 or more than 8 (subs included).
+  - `kills_match_deaths`: failed if kills > deaths, or 0 kills with 10+
+    deaths; suspect if kills < 0.85 x deaths.
+  - `damage_when_kills`: failed if 0 damage with kills or 10+ deaths;
+    suspect if damage per kill is outside 60-250 (with 10+ kills).
+  - `score_matches_engine`: `final_score` against the team entities'
+    scores (m_iScore) at the last round end. Failed if the totals agree but
+    the split differs (rounds credited to the wrong team); suspect if the
+    totals differ (e.g. a backup restore replayed rounds).
+  - `plausible_final_score`: suspect unless 13-x / 16-x, an MR3 overtime
+    finish, a draw at 12+3k / 15+3k, or a team surrendered.
+  - `zero_impact_players`: players with deaths but no kills and no damage.
+    Failed if that is every player; suspect if 3 or more.
+
+  **Only `failed` is withheld.** A partly wrong team split (say one player
+  on the wrong team, kills about 0.8 x deaths) is only `suspect`, and a
+  suspect parse is **published** with its `quality` report: the portal has
+  to look at `quality.status` to flag it. A `failed` parse is written to
+  `stats/rejected/` (not served), recorded in `stats/rejected/index.json`
+  with the service and check versions, and logged at error as `REJECTED`;
+  its parse budget is spent. At startup, demos rejected by a different
+  service or check version get a fresh budget, so a fixed release
+  re-parses them once. Metrics: `portal_demo_stats_parse_quality_total{status}`
+  per parse and `portal_demo_stats_stats_files{quality}` gauges (`ok`,
+  `suspect`, `unchecked`, `rejected`). To audit existing stats files:
+  `parse-one --check-stats stats/*.stats.json`.
 - Stats files are written atomically (tmp + rename); nothing is written on
-  parse failure. A failing demo is retried at most 3 times per process
-  lifetime and then reported in `/health` as `failed`.
+  parse failure. A failing demo is tried at most 3 times; the
+  counts are kept in `parse-attempts.json` and survive restarts. It is then
+  reported in `/health` as `failed` (to retry, delete its entry from that
+  file).
 - Dropping a demo file into `{data_dir}/demos/` is enough — no S3 required.
 
 ## Building
