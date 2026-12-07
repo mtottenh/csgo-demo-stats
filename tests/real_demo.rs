@@ -172,3 +172,48 @@ fn parses_real_demo_with_plausible_stats() {
         out.display()
     );
 }
+
+/// Match 5 map 2 (de_ancient, 2026-12-06 21:39 UTC). A flash thrown at the
+/// end of round 12 popped after the halftime `round_end` and before the side
+/// swap; its `player_blind` events (pre-swap teams) fell into round 13's
+/// window, and up to 0.3.x merged both teams into one: every player on
+/// team_2, 0 kills and 0 damage for everyone. Copy the demo (~240 MB) from
+/// the demo-stats host's `demos/` directory into `testdata/` to run:
+///   cargo test --release --test real_demo -- --ignored halftime --nocapture
+const ANCIENT_HALFTIME_FLASH: &str =
+    "2026-12-06_21-39-53_5_de_ancient_Ultimate_Crew_Reloaded_vs_Nova_My_Dead_Body.dem";
+
+#[test]
+#[ignore = "requires the 2026-12-06 de_ancient demo in testdata/"]
+fn halftime_flash_does_not_merge_teams() {
+    let path = testdata(ANCIENT_HALFTIME_FLASH);
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("missing test demo {}: {e}", path.display()));
+    let stats = parse_demo_stats(&bytes, ANCIENT_HALFTIME_FLASH, Utc::now()).expect("parse");
+
+    assert_eq!(stats.rounds.len(), 22);
+    assert_eq!(stats.player_summaries.len(), 10);
+    for round in &stats.rounds {
+        let mut per_team: std::collections::BTreeMap<&str, usize> = Default::default();
+        for ps in round.player_states.values() {
+            *per_team.entry(ps.team.team_name.as_str()).or_default() += 1;
+        }
+        assert_eq!(
+            per_team.values().copied().collect::<Vec<_>>(),
+            vec![5, 5],
+            "round {}: {per_team:?}",
+            round.round_number
+        );
+    }
+    let total = |f: fn(&portal_demo_stats::schema::PlayerSummary) -> i32| -> i32 {
+        stats.player_summaries.values().map(f).sum()
+    };
+    let (kills, deaths) = (total(|p| p.kills), total(|p| p.deaths));
+    assert!(
+        kills > 150 && kills <= deaths,
+        "kills {kills} deaths {deaths}"
+    );
+    assert!(total(|p| p.damage_dealt) > 15_000);
+    let score: Vec<i32> = stats.final_score.values().copied().collect();
+    assert_eq!(score, vec![9, 13], "team_1 9 - 13 team_2");
+}

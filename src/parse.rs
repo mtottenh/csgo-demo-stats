@@ -586,6 +586,117 @@ fn rounds_played_source(n_rounds: usize, fallback_rounds: usize) -> &'static str
     }
 }
 
+/// Partition the players mentioned in live events into two teams (groups 0
+/// and 1) from `(round, steamid, side)` mentions.
+///
+/// Two players on the same side of a round are evidence for "same team"
+/// (+1 per round), on opposite sides for "opponents" (-1 per round). Players
+/// are placed greedily, most-evidenced first, starting from the most
+/// mentioned player, then each player is re-checked against everyone else
+/// until stable. For consistent mentions this is exactly the split into the
+/// two connected sets of teammates; unlike a plain union of same-side
+/// buckets, a stray inconsistent mention (a player read on the wrong side of
+/// a round) is outvoted instead of merging both teams into one.
+///
+/// Players with no evidence relative to anyone else are left out (the caller
+/// attaches them by end-of-match team). Deterministic: ties break on the
+/// smallest SteamID.
+fn split_teams(mentions: &[(usize, u64, Side)]) -> AHashMap<u64, usize> {
+    let mut buckets: BTreeMap<(usize, bool), Vec<u64>> = BTreeMap::new();
+    for &(round, sid, side) in mentions {
+        buckets
+            .entry((round, side == Side::Ct))
+            .or_default()
+            .push(sid);
+    }
+    for b in buckets.values_mut() {
+        b.sort_unstable();
+        b.dedup();
+    }
+    let mut sids: Vec<u64> = mentions.iter().map(|m| m.1).collect();
+    sids.sort_unstable();
+    sids.dedup();
+    let n = sids.len();
+    let idx: AHashMap<u64, usize> = sids.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+
+    // Pairwise affinity and per-player number of mentioned rounds.
+    let mut w = vec![0i32; n * n];
+    let mut rounds_seen: AHashSet<(usize, usize)> = AHashSet::default();
+    for (&(round, ct), members) in &buckets {
+        for (k, &a) in members.iter().enumerate() {
+            let ia = idx[&a];
+            rounds_seen.insert((round, ia));
+            for &b in &members[k + 1..] {
+                let ib = idx[&b];
+                w[ia * n + ib] += 1;
+                w[ib * n + ia] += 1;
+            }
+            // Opponents: the other side of the same round (count each pair
+            // once, from the CT bucket).
+            if ct {
+                if let Some(other) = buckets.get(&(round, false)) {
+                    for &b in other {
+                        let ib = idx[&b];
+                        if ib != ia {
+                            w[ia * n + ib] -= 1;
+                            w[ib * n + ia] -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut weight = vec![0usize; n];
+    for &(_, i) in &rounds_seen {
+        weight[i] += 1;
+    }
+
+    // +1 = group 0, -1 = group 1, 0 = unplaced.
+    let mut sign = vec![0i32; n];
+    let pull = |sign: &[i32], u: usize| -> i32 {
+        (0..n)
+            .filter(|&a| a != u)
+            .map(|a| w[u * n + a] * sign[a])
+            .sum()
+    };
+    let Some(seed) = (0..n).max_by_key(|&i| (weight[i], std::cmp::Reverse(i))) else {
+        return AHashMap::default();
+    };
+    sign[seed] = 1;
+    loop {
+        let best = (0..n)
+            .filter(|&u| sign[u] == 0)
+            .map(|u| (u, pull(&sign, u)))
+            .filter(|&(_, p)| p != 0)
+            .max_by_key(|&(u, p)| (p.abs(), std::cmp::Reverse(u)));
+        let Some((u, p)) = best else { break };
+        sign[u] = p.signum();
+    }
+    // Local refinement: move any player whose evidence now points the other
+    // way. Bounded; consistent input never moves anyone.
+    for _ in 0..n.max(1) {
+        let mut changed = false;
+        for u in 0..n {
+            if sign[u] == 0 {
+                continue;
+            }
+            let p = pull(&sign, u);
+            if p != 0 && p.signum() != sign[u] {
+                sign[u] = p.signum();
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    sids.iter()
+        .enumerate()
+        .filter(|&(i, _)| sign[i] != 0)
+        .map(|(i, &sid)| (sid, if sign[i] > 0 { 0 } else { 1 }))
+        .collect()
+}
+
 fn aggregate(
     map_name: String,
     player_md: &[PlayerEndMetaData],
@@ -640,12 +751,31 @@ fn aggregate(
     // Tick the round started at (for event_time fallback).
     let start_tick_of = |round_idx: usize| -> i32 { live[round_idx].start_tick };
 
+    // Round whose team assignment an event's `team_num` reflects. An event
+    // between a round's `round_end` and the next `round_start` (exit frags,
+    // a flash popping after the round was decided, bomb-explosion deaths)
+    // falls in the NEXT round's window, but the teams are still the ones of
+    // the round that just ended: the side swap at halftime / in overtime
+    // happens at the restart, i.e. at the next `round_start`. Attributing
+    // such an event's team_num to the next round put one player on both
+    // sides of a post-swap round and merged both teams into one.
+    let team_round_of = |tick: i32| -> Option<usize> {
+        let idx = round_of(tick)?;
+        Some(if idx > 0 && tick < live[idx].start_tick {
+            idx - 1
+        } else {
+            idx
+        })
+    };
+
     // ---- Team grouping ----------------------------------------------------
     // Sides swap at halftime (and in OT), so a player's absolute team number
-    // is only meaningful within a round. Union-find players sharing a
-    // (round, side) bucket: teammates stay teammates across side swaps, and
-    // players who left mid-match still group correctly. The mentions also
-    // feed the per-round side vote below.
+    // is only meaningful within a round. Players sharing a (round, side)
+    // bucket are teammates and players on opposite sides of a round are
+    // opponents; `split_teams` partitions on that evidence by weight, so one
+    // inconsistent mention cannot merge the teams. Teammates stay teammates
+    // across side swaps, and players who left mid-match still group
+    // correctly. The mentions also feed the per-round side vote below.
     let mut mentions: Vec<(usize, u64, Side)> = Vec::new(); // (round, steamid, side)
     for ev in events {
         if is_warmup(ev)
@@ -656,7 +786,7 @@ fn aggregate(
         {
             continue;
         }
-        let Some(round_idx) = round_of(ev.tick) else {
+        let Some(round_idx) = team_round_of(ev.tick) else {
             continue;
         };
         for prefix in ["user", "attacker", "assister"] {
@@ -671,15 +801,8 @@ fn aggregate(
         }
     }
 
-    fn find(uf: &mut [usize], mut x: usize) -> usize {
-        while uf[x] != x {
-            uf[x] = uf[uf[x]];
-            x = uf[x];
-        }
-        x
-    }
-
-    let group_of: AHashMap<u64, usize> = if mentions.is_empty() {
+    let split = split_teams(&mentions);
+    let group_of: AHashMap<u64, usize> = if split.is_empty() {
         // No usable events (degenerate demo): group by end-of-match team.
         end_team
             .iter()
@@ -696,37 +819,12 @@ fn aggregate(
             s.dedup();
             s
         };
-        let index: AHashMap<u64, usize> = sids.iter().enumerate().map(|(i, &s)| (s, i)).collect();
-        let mut uf: Vec<usize> = (0..sids.len()).collect();
-        let mut buckets: AHashMap<(usize, bool), usize> = AHashMap::default();
-        for &(round_idx, sid, side) in &mentions {
-            let i = index[&sid];
-            match buckets.get(&(round_idx, side == Side::Ct)) {
-                Some(&rep) => {
-                    let (a, b) = (find(&mut uf, rep), find(&mut uf, i));
-                    uf[a] = b;
-                }
-                None => {
-                    buckets.insert((round_idx, side == Side::Ct), i);
-                }
-            }
-        }
-        let mut comp_members: AHashMap<usize, Vec<usize>> = AHashMap::default();
-        for i in 0..sids.len() {
-            let r = find(&mut uf, i);
-            comp_members.entry(r).or_default().push(i);
-        }
-        let mut comps: Vec<(usize, Vec<usize>)> = comp_members.into_iter().collect();
-        comps.sort_by_key(|(_, m)| std::cmp::Reverse(m.len()));
-        let root_a = comps.first().map(|c| c.0);
-        let root_b = comps.get(1).map(|c| c.0);
-        // Majority end-of-match team number of a component (for attaching
-        // event-less players).
-        let majority_end_team = |members: Option<&Vec<usize>>| -> Option<i32> {
-            let members = members?;
+        // Majority end-of-match team number of a group (for attaching
+        // players the events could not place).
+        let majority_end_team = |group: usize| -> Option<i32> {
             let (mut two, mut three) = (0, 0);
-            for &i in members {
-                match end_team.get(&sids[i]) {
+            for (sid, _) in split.iter().filter(|(_, &g)| g == group) {
+                match end_team.get(sid) {
                     Some(2) => two += 1,
                     Some(3) => three += 1,
                     _ => {}
@@ -738,30 +836,29 @@ fn aggregate(
                 std::cmp::Ordering::Equal => None,
             }
         };
-        let maj_a = majority_end_team(comps.first().map(|c| &c.1));
-        let maj_b = majority_end_team(comps.get(1).map(|c| &c.1));
+        let maj = [majority_end_team(0), majority_end_team(1)];
 
         let mut group_of = AHashMap::default();
         let mut group_sizes = [0usize, 0usize];
-        for (i, &sid) in sids.iter().enumerate() {
-            let root = find(&mut uf, i);
-            let group = if Some(root) == root_a {
+        for (_, &g) in split.iter() {
+            group_sizes[g] += 1;
+        }
+        for &sid in &sids {
+            if let Some(&g) = split.get(&sid) {
+                group_of.insert(sid, g);
+                continue;
+            }
+            // Event-less player: attach via end-of-match team majority,
+            // falling back to the smaller group.
+            let et = end_team.get(&sid).copied();
+            let group = if et.is_some() && et == maj[0] {
                 0
-            } else if Some(root) == root_b {
+            } else if et.is_some() && et == maj[1] {
                 1
+            } else if group_sizes[0] <= group_sizes[1] {
+                0
             } else {
-                // Event-less player: attach via end-of-match team majority,
-                // falling back to the smaller group.
-                let et = end_team.get(&sid).copied();
-                if et.is_some() && et == maj_a {
-                    0
-                } else if et.is_some() && et == maj_b {
-                    1
-                } else if group_sizes[0] <= group_sizes[1] {
-                    0
-                } else {
-                    1
-                }
+                1
             };
             group_sizes[group] += 1;
             group_of.insert(sid, group);
@@ -1347,6 +1444,126 @@ mod tests {
             Utc::now(),
         )
         .unwrap()
+    }
+
+    fn blind(tick: i32, attacker: (u64, i32), victim: (u64, i32)) -> GameEvent {
+        ev(
+            "player_blind",
+            tick,
+            vec![
+                ("attacker_steamid", Variant::U64(attacker.0)),
+                ("attacker_team_num", Variant::I32(attacker.1)),
+                ("user_steamid", Variant::U64(victim.0)),
+                ("user_team_num", Variant::I32(victim.1)),
+                ("blind_duration", Variant::F32(2.0)),
+                warmup(false),
+            ],
+        )
+    }
+
+    /// Two-round "half" with a side swap in between, mirroring the
+    /// 2026-12-06 de_ancient demo (match 5 map 2): team {A, C} is CT in
+    /// round 1 and T in round 2, team {B, D} the reverse. A flash thrown at
+    /// the end of round 1 pops AFTER its `round_end` but before the swap at
+    /// the next `round_start`, so its `player_blind` carries the round-1
+    /// teams while falling in round 2's event window.
+    fn halftime_gap_fixture() -> (Vec<PlayerEndMetaData>, Vec<GameEvent>) {
+        let md = vec![
+            md(SID_A, "A", 2),
+            md(SID_B, "B", 3),
+            md(SID_C, "C", 2),
+            md(SID_D, "D", 3),
+        ];
+        let events = vec![
+            // Round 1: A, C = CT (3); B, D = T (2).
+            ev("round_start", 100, vec![warmup(false)]),
+            ev("round_freeze_end", 200, vec![warmup(false)]),
+            hurt(300, (SID_A, 3), (SID_B, 2), 50, 50),
+            hurt(310, (SID_D, 2), (SID_C, 3), 40, 60),
+            round_end(400, "CT", false),
+            // Halftime gap: B's flash pops with pre-swap teams.
+            blind(420, (SID_B, 2), (SID_A, 3)),
+            blind(420, (SID_B, 2), (SID_D, 2)),
+            // Round 2: swapped, A, C = T (2); B, D = CT (3).
+            ev("round_start", 500, vec![warmup(false)]),
+            ev("round_freeze_end", 600, vec![warmup(false)]),
+            hurt(700, (SID_B, 3), (SID_A, 2), 60, 40),
+            hurt(710, (SID_C, 2), (SID_D, 3), 70, 30),
+            round_end(800, "T", false),
+        ];
+        (md, events)
+    }
+
+    #[test]
+    fn event_between_round_end_and_side_swap_keeps_teams_apart() {
+        let (md, events) = halftime_gap_fixture();
+        let on_team = samples(&[
+            (200, &[SID_A, SID_B, SID_C, SID_D]),
+            (600, &[SID_A, SID_B, SID_C, SID_D]),
+        ]);
+        let stats = run_aggregate(&md, &events, &on_team);
+        let team = |sid: u64| {
+            stats.player_summaries[&sid.to_string()]
+                .team
+                .clone()
+                .unwrap()
+                .team_id
+        };
+        assert_eq!(team(SID_A), team(SID_C));
+        assert_eq!(team(SID_B), team(SID_D));
+        assert_ne!(team(SID_A), team(SID_B));
+        // Every round has both teams, and damage between them counts.
+        for r in &stats.rounds {
+            let ids: AHashSet<i32> = r.player_states.values().map(|p| p.team.team_id).collect();
+            assert_eq!(ids.len(), 2, "round {} has one team", r.round_number);
+        }
+        let dmg = |sid: u64| stats.player_summaries[&sid.to_string()].damage_dealt;
+        assert_eq!(
+            (dmg(SID_A), dmg(SID_B), dmg(SID_C), dmg(SID_D)),
+            (50, 60, 70, 40)
+        );
+        // Round 1 won by CT = team {A, C}; round 2 by T = also team {A, C}.
+        assert_eq!(stats.final_score.values().copied().max(), Some(2));
+        assert_eq!(stats.teams["team_A"].team_side, "CT");
+    }
+
+    #[test]
+    fn split_teams_outvotes_a_stray_wrong_side_mention() {
+        // Rounds 0..3: {A, C} on CT, {B, D} on T. One bad mention puts A on
+        // T in round 1; a plain union of same-side buckets merged everyone.
+        let mut m = Vec::new();
+        for r in 0..3 {
+            m.push((r, SID_A, Side::Ct));
+            m.push((r, SID_C, Side::Ct));
+            m.push((r, SID_B, Side::T));
+            m.push((r, SID_D, Side::T));
+        }
+        m.push((1, SID_A, Side::T));
+        let g = split_teams(&m);
+        assert_eq!(g.len(), 4);
+        assert_eq!(g[&SID_A], g[&SID_C]);
+        assert_eq!(g[&SID_B], g[&SID_D]);
+        assert_ne!(g[&SID_A], g[&SID_B]);
+    }
+
+    #[test]
+    fn split_teams_follows_side_swaps_and_skips_isolated_players() {
+        // Swap after round 0; E only ever appears alone (no evidence).
+        let m = vec![
+            (0, SID_A, Side::Ct),
+            (0, SID_B, Side::T),
+            (1, SID_A, Side::T),
+            (1, SID_C, Side::T),
+            (1, SID_B, Side::Ct),
+            (2, SID_D, Side::Ct),
+            (2, SID_C, Side::T),
+            (3, STEAMID64_MIN + 5, Side::T),
+        ];
+        let g = split_teams(&m);
+        assert_eq!(g[&SID_A], g[&SID_C]);
+        assert_eq!(g[&SID_B], g[&SID_D]);
+        assert_ne!(g[&SID_A], g[&SID_B]);
+        assert!(!g.contains_key(&(STEAMID64_MIN + 5)));
     }
 
     #[test]
