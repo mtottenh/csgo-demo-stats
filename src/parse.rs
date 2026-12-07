@@ -489,6 +489,15 @@ struct LiveRound {
     /// Tick of the round's `round_start` (event_time fallback); falls back to
     /// the previous round's end tick (0 for the first round).
     start_tick: i32,
+    /// Tick of the FIRST non-warmup `round_start` in the round's window,
+    /// else the previous round's end tick. Events before it (after the
+    /// previous `round_end`) still carry the previous round's teams: a
+    /// halftime / overtime side swap happens at the first restart. A
+    /// mid-round backup restore or `mp_restartgame` adds further
+    /// `round_start`s to the same window (the parser emits `round_end` only
+    /// when the round counter advances); those come after the swap, so the
+    /// boundary must be the first one, not `start_tick`.
+    teams_from_tick: i32,
     /// Tick at which the players taking part in the round are sampled: the
     /// round's last non-warmup `round_freeze_end`, else its `round_start`.
     /// `None` when the round has neither event (then everyone is credited).
@@ -528,11 +537,13 @@ fn live_rounds(events: &[&GameEvent]) -> Result<Vec<LiveRound>, String> {
         let lo = prev_end.unwrap_or(i32::MIN);
         let in_window = |t: &i32| *t > lo && *t <= end_tick;
         let start = round_start_ticks.iter().copied().rfind(in_window);
+        let first_start = round_start_ticks.iter().copied().find(in_window);
         let freeze_end = freeze_end_ticks.iter().copied().rfind(in_window);
         rounds.push(LiveRound {
             end_tick,
             winner,
             start_tick: start.unwrap_or(prev_end.unwrap_or(0)),
+            teams_from_tick: first_start.unwrap_or(prev_end.unwrap_or(0)),
             sample_tick: freeze_end.or(start),
         });
         prev_end = Some(end_tick);
@@ -763,7 +774,7 @@ fn aggregate(
     // sides of a post-swap round and merged both teams into one.
     let team_round_of = |tick: i32| -> Option<usize> {
         let idx = round_of(tick)?;
-        Some(if idx > 0 && tick < live[idx].start_tick {
+        Some(if idx > 0 && tick < live[idx].teams_from_tick {
             idx - 1
         } else {
             idx
@@ -1530,6 +1541,49 @@ mod tests {
         assert_eq!(stats.teams["team_A"].team_side, "CT");
     }
 
+    /// As `halftime_gap_fixture`, but round 2 is restarted mid-round (MatchZy
+    /// backup restore / `mp_restartgame`): its window holds two
+    /// `round_start`s. Events of the aborted attempt (between the two) are
+    /// post-swap and belong to round 2, not to the gap.
+    #[test]
+    fn restart_after_the_swap_keeps_aborted_attempt_in_the_new_half() {
+        let (md, mut events) = halftime_gap_fixture();
+        // Aborted first attempt of round 2, post-swap teams, then a restart.
+        events.extend([
+            ev("round_start", 440, vec![warmup(false)]),
+            ev("round_freeze_end", 450, vec![warmup(false)]),
+            hurt(460, (SID_B, 3), (SID_A, 2), 10, 90),
+            hurt(461, (SID_D, 3), (SID_C, 2), 10, 90),
+            hurt(462, (SID_A, 2), (SID_D, 3), 10, 90),
+            hurt(463, (SID_C, 2), (SID_B, 3), 10, 90),
+            hurt(464, (SID_A, 2), (SID_B, 3), 10, 80),
+            hurt(465, (SID_C, 2), (SID_D, 3), 10, 80),
+        ]);
+        events.sort_by_key(|e| e.tick);
+        let refs: Vec<&GameEvent> = events.iter().collect();
+        let live = live_rounds(&refs).unwrap();
+        assert_eq!(live[1].teams_from_tick, 440, "first round_start");
+        assert_eq!(live[1].start_tick, 500, "last round_start");
+        let on_team = samples(&[
+            (200, &[SID_A, SID_B, SID_C, SID_D]),
+            (600, &[SID_A, SID_B, SID_C, SID_D]),
+        ]);
+        let stats = run_aggregate(&md, &events, &on_team);
+        let team = |sid: u64| {
+            stats.player_summaries[&sid.to_string()]
+                .team
+                .clone()
+                .unwrap()
+        };
+        assert_eq!(team(SID_A), team(SID_C));
+        assert_eq!(team(SID_B), team(SID_D));
+        assert_ne!(team(SID_A).team_id, team(SID_B).team_id);
+        // {A, C}: CT in round 1 (won by CT), T in round 2 (won by T).
+        assert_eq!(team(SID_A).team_side, "CT");
+        assert_eq!(stats.final_score[&team(SID_A).team_name], 2);
+        assert_eq!(stats.rounds[1].winner_team, team(SID_A).team_name);
+    }
+
     #[test]
     fn split_teams_outvotes_a_stray_wrong_side_mention() {
         // Rounds 0..3: {A, C} on CT, {B, D} on T. One bad mention puts A on
@@ -1614,6 +1668,7 @@ mod tests {
                 end_tick: (i as i32 + 1) * 100,
                 winner: Side::Ct,
                 start_tick: 0,
+                teams_from_tick: 0,
                 sample_tick,
             })
             .collect();
