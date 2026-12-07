@@ -150,6 +150,111 @@ fn is_demo_file(name: &str) -> bool {
     name.ends_with(".dem") || name.ends_with(".dem.bz2")
 }
 
+/// Index of rejected parses, in [`REJECTED_DIR`]: demo file name ->
+/// [`Rejection`].
+const REJECTED_INDEX: &str = "index.json";
+
+/// Why and by which build a demo's parse was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Rejection {
+    /// `CARGO_PKG_VERSION` of the build that rejected it.
+    pub service_version: String,
+    /// `quality::QUALITY_VERSION` it was judged by.
+    pub quality_version: i32,
+    pub reason: String,
+}
+
+impl Rejection {
+    fn current(reason: String) -> Self {
+        Rejection {
+            service_version: env!("CARGO_PKG_VERSION").to_string(),
+            quality_version: crate::quality::QUALITY_VERSION,
+            reason,
+        }
+    }
+
+    fn is_stale(&self) -> bool {
+        self.service_version != env!("CARGO_PKG_VERSION")
+            || self.quality_version != crate::quality::QUALITY_VERSION
+    }
+}
+
+fn rejected_index_path(stats_dir: &Path) -> PathBuf {
+    stats_dir.join(REJECTED_DIR).join(REJECTED_INDEX)
+}
+
+async fn load_rejections(stats_dir: &Path) -> HashMap<String, Rejection> {
+    match tokio::fs::read(rejected_index_path(stats_dir)).await {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+            warn!("ignoring unreadable rejected index: {e}");
+            HashMap::new()
+        }),
+        Err(_) => HashMap::new(),
+    }
+}
+
+async fn save_rejections(stats_dir: &Path, index: &HashMap<String, Rejection>) {
+    let path = rejected_index_path(stats_dir);
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir).await.ok();
+    }
+    let Ok(json) = serde_json::to_vec_pretty(index) else {
+        return;
+    };
+    if let Err(e) = write_atomic(&path, &json).await {
+        warn!("could not write {}: {e}", path.display());
+    }
+}
+
+/// Record (`Some(reason)`) or clear (`None`, after publishing) a demo's
+/// rejection.
+async fn record_rejection(stats_dir: &Path, demo: &str, reason: Option<String>) {
+    let mut index = load_rejections(stats_dir).await;
+    let changed = match reason {
+        Some(r) => {
+            index.insert(demo.to_string(), Rejection::current(r));
+            true
+        }
+        None => index.remove(demo).is_some(),
+    };
+    if changed {
+        save_rejections(stats_dir, &index).await;
+    }
+}
+
+/// Give demos rejected by a different build (service or quality-check
+/// version) a fresh parse budget: the release may have fixed the parse.
+/// Their index entries are dropped; a parse rejected again is re-recorded
+/// with the current versions, so each build tries once. Returns the demos
+/// re-queued.
+pub async fn requeue_stale_rejections(
+    stats_dir: &Path,
+    attempts: &mut HashMap<String, u32>,
+) -> Vec<String> {
+    let mut index = load_rejections(stats_dir).await;
+    let stale: Vec<String> = index
+        .iter()
+        .filter(|(_, r)| r.is_stale())
+        .map(|(d, _)| d.clone())
+        .collect();
+    if stale.is_empty() {
+        return stale;
+    }
+    for demo in &stale {
+        let r = index.remove(demo).expect("listed");
+        attempts.remove(demo);
+        info!(
+            "re-queueing {demo}: rejected by {} (quality checks v{}), this is {} (v{})",
+            r.service_version,
+            r.quality_version,
+            env!("CARGO_PKG_VERSION"),
+            crate::quality::QUALITY_VERSION
+        );
+    }
+    save_rejections(stats_dir, &index).await;
+    stale
+}
+
 /// Runs forever: poll S3 (when configured), scan the demos dir, parse
 /// anything without stats, one demo at a time.
 pub async fn run(config: Config, status: std::sync::Arc<SharedStatus>) {
@@ -166,7 +271,13 @@ pub async fn run(config: Config, status: std::sync::Arc<SharedStatus>) {
     // restarted.
     let attempts_file = attempts_path(&config.data_dir);
     {
-        let restored = load_attempts(&attempts_file).await;
+        let mut restored = load_attempts(&attempts_file).await;
+        if !requeue_stale_rejections(&stats_dir, &mut restored)
+            .await
+            .is_empty()
+        {
+            save_attempts(&attempts_file, &restored).await;
+        }
         let mut st = status.0.lock().unwrap();
         st.attempts = restored;
     }
@@ -309,13 +420,15 @@ pub async fn scan_once(
         match result {
             Ok(ParseOutcome::Rejected { reason }) => {
                 // Deterministic: spend the whole budget so the same build
-                // does not re-parse it every scan. To retry after a fix,
-                // delete its entry from ATTEMPTS_FILE.
+                // does not re-parse it every scan. The rejection is recorded
+                // with this build's versions; a different build re-queues it
+                // at startup (`requeue_stale_rejections`).
                 error!(
                     "REJECTED {name}: quality checks failed, not publishing stats \
-                     (output kept in {REJECTED_DIR}/; delete its entry from \
-                     {ATTEMPTS_FILE} to re-parse after a fix): {reason}"
+                     (output kept in {REJECTED_DIR}/; re-parsed automatically \
+                     by the next release): {reason}"
                 );
+                record_rejection(stats_dir, &name, Some(reason)).await;
                 let snapshot = {
                     let mut st = status.0.lock().unwrap();
                     st.attempts.insert(name.clone(), MAX_ATTEMPTS);
@@ -326,6 +439,7 @@ pub async fn scan_once(
                 }
             }
             Ok(ParseOutcome::Published { quality }) => {
+                record_rejection(stats_dir, &name, None).await;
                 if quality == STATUS_OK {
                     info!("wrote {}", stats_path.display());
                 } else {
@@ -626,6 +740,44 @@ mod tests {
             .unwrap();
         update_counts(&dir.join("demos"), &stats, &status, 0).await;
         assert_eq!(status.0.lock().unwrap().quality_counts()["suspect"], 0);
+
+        tokio::fs::remove_dir_all(&dir).await.ok();
+    }
+
+    #[tokio::test]
+    async fn rejections_from_another_build_are_requeued_once() {
+        let dir = std::env::temp_dir().join(format!("demo-stats-requeue-{}", std::process::id()));
+        let stats = dir.join("stats");
+        record_rejection(&stats, "new.dem", Some("two_teams: x".to_string())).await;
+        record_rejection(&stats, "gone.dem", Some("y".to_string())).await;
+        record_rejection(&stats, "gone.dem", None).await;
+        let mut index = load_rejections(&stats).await;
+        assert_eq!(index.len(), 1);
+        index.insert(
+            "old.dem".to_string(),
+            Rejection {
+                service_version: "0.0.1".to_string(),
+                ..Rejection::current("z".to_string())
+            },
+        );
+        save_rejections(&stats, &index).await;
+
+        let mut attempts: HashMap<String, u32> =
+            [("new.dem", MAX_ATTEMPTS), ("old.dem", MAX_ATTEMPTS)]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+        let requeued = requeue_stale_rejections(&stats, &mut attempts).await;
+        assert_eq!(requeued, ["old.dem"]);
+        assert!(!attempts.contains_key("old.dem"), "fresh budget");
+        assert_eq!(
+            attempts["new.dem"], MAX_ATTEMPTS,
+            "same build: stays rejected"
+        );
+        // Only once per build.
+        assert!(requeue_stale_rejections(&stats, &mut attempts)
+            .await
+            .is_empty());
 
         tokio::fs::remove_dir_all(&dir).await.ok();
     }
